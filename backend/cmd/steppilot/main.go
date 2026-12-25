@@ -23,7 +23,7 @@ func main() {
 	}
 }
 
-func serve() error {
+func newHandler() http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
@@ -32,9 +32,13 @@ func serve() error {
 		_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
 	})
 
+	return mux
+}
+
+func serve() error {
 	server := &http.Server{
 		Addr:              "127.0.0.1:8080",
-		Handler:           mux,
+		Handler:           newHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
 
