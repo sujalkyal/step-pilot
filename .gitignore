@@ -1,0 +1,49 @@
+# Environment files and secrets
+.env*
+*.env
+*.env.*
+!.env.example
+
+# Local application state
+.local/
+
+# Credentials, keys and certificates
+*.pem
+*.key
+*.p12
+*.pfx
+*.crt
+*.cer
+*.cookies
+*cookiejar*
+*.headers
+headers.txt
+
+# Logs
+*.log
+logs/
+
+# Build artifacts and binaries
+bin/
+*.exe
+*.dll
+*.so
+*.dylib
+/flowforge
+/steppilot
+
+# Go workspace files (local development)
+go.work
+go.work.sum
+
+# Go test and coverage artifacts
+*.test
+*.prof
+*.cover
+coverage/
+coverage.out
+
+# Operating system files
+.DS_Store
+Thumbs.db
+Desktop.ini
