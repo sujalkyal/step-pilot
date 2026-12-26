@@ -39,3 +39,33 @@ func TestLivezRejectsPost(t *testing.T) {
 			http.StatusMethodNotAllowed, rec.Code)
 	}
 }
+
+func TestReadyzUnavailable(t *testing.T) {
+	req := httptest.NewRequest(
+		http.MethodGet,
+		"/readyz",
+		nil,
+	)
+
+	rec := httptest.NewRecorder()
+
+	newHandler().ServeHTTP(rec, req)
+
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf(
+			"expected status %d, got %d",
+			http.StatusServiceUnavailable,
+			rec.Code,
+		)
+	}
+
+	if got := rec.Header().Get("Content-Type"); got != "application/json" {
+		t.Fatalf("expected application/json, got %q", got)
+	}
+
+	const want = "{\"status\":\"unavailable\"}\n"
+
+	if got := rec.Body.String(); got != want {
+		t.Fatalf("expected body %q, got %q", want, got)
+	}
+}
