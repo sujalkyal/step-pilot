@@ -1,0 +1,28 @@
+{
+  "schema_version": 1,
+  "name": "Support ticket",
+  "description": "Select the topic as a title and pair it with the original severity.",
+  "input_fields": {
+    "topic": "string",
+    "severity": "string"
+  },
+  "steps": [
+    {
+      "key": "title",
+      "label": "Select title",
+      "action": "select",
+      "inputs": {
+        "title": "input.topic"
+      }
+    },
+    {
+      "key": "preview",
+      "label": "Preview ticket",
+      "action": "select",
+      "inputs": {
+        "title": "steps.title.title",
+        "severity": "input.severity"
+      }
+    }
+  ]
+}
