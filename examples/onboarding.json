@@ -1,0 +1,50 @@
+{
+  "schema_version": 1,
+  "name": "Customer onboarding",
+  "description": "Verify a sample email, simulate payment, provision an account and send a simulated welcome.",
+  "input_fields": {
+    "email": "string",
+    "plan": "string"
+  },
+  "steps": [
+    {
+      "key": "verify",
+      "label": "Verify email",
+      "action": "demo",
+      "operation": "verify_email",
+      "inputs": {
+        "email": "input.email"
+      }
+    },
+    {
+      "key": "pay",
+      "label": "Simulate payment",
+      "action": "demo",
+      "operation": "simulate_payment",
+      "inputs": {
+        "customer_id": "steps.verify.customer_id",
+        "plan": "input.plan"
+      }
+    },
+    {
+      "key": "provision",
+      "label": "Provision account",
+      "action": "demo",
+      "operation": "provision_account",
+      "inputs": {
+        "customer_id": "steps.verify.customer_id",
+        "receipt_id": "steps.pay.receipt_id"
+      }
+    },
+    {
+      "key": "welcome",
+      "label": "Send welcome",
+      "action": "demo",
+      "operation": "send_welcome",
+      "inputs": {
+        "account_id": "steps.provision.account_id",
+        "email": "input.email"
+      }
+    }
+  ]
+}

@@ -12,11 +12,15 @@ persistence, retries, idempotency, and failure recovery.
 The orchestration engine is being implemented from scratch rather than
 wrapping an existing workflow orchestration framework.
 
-> **Development status:** Phase 1 — Database foundation.
-> The HTTP server, database schema, migration infrastructure,
-> restricted database access, runtime configuration and connection
-> pool are implemented. Workflow execution and authoring capabilities
-> are not yet available.
+> **Development status:** Phase 1 — Generic sequential workflow engine.
+>
+> The HTTP server, PostgreSQL foundation, restricted database access,
+> workflow definition language, action registry, workflow validation
+> and sequential execution engine are implemented.
+>
+> The engine is verified through automated tests and currently executes
+> independently of HTTP and PostgreSQL. Persistent workflow executions,
+> background workers and workflow management APIs are not yet implemented.
 
 ## Project goals
 
@@ -47,15 +51,21 @@ step-pilot/
 │   ├── cmd/
 │   │   └── steppilot/       # Application entry point
 │   ├── internal/
-│   │   ├── config/         # Runtime configuration
-│   │   └── postgres/       # Database connection management
+│   │   ├── action/          # Action registry and implementations
+│   │   ├── config/          # Runtime configuration
+│   │   ├── engine/          # Sequential execution and value resolution
+│   │   ├── postgres/        # Database connection management
+│   │   └── workflow/        # Workflow definitions and validation
 │   ├── go.mod
 │   └── go.sum
 ├── db/
-│   ├── bootstrap.sql       # Database roles and schema setup
-│   └── migrations/         # Version-controlled SQL migrations
+│   ├── bootstrap.sql        # Database roles and schema setup
+│   └── migrations/          # Version-controlled SQL migrations
 ├── docs/
-│   └── schema.md           # Database data dictionary
+│   └── schema.md            # Database data dictionary
+├── examples/
+│   ├── onboarding.json      # Customer onboarding workflow
+│   └── support-ticket.json  # Support-ticket workflow
 ├── compose.yaml
 ├── .env.example
 ├── .gitignore
@@ -79,9 +89,27 @@ step-pilot/
 - PostgreSQL connection pooling through pgxpool.
 - Database connectivity, identity and schema checks during startup.
 - Automated HTTP handler and configuration validation tests.
+- Versioned workflow definition format using JSON.
+- Generic registry of supported actions and their input/output contracts.
+- Deterministic simulated onboarding operations.
+- Configurable field-selection action.
+- Workflow definition and execution-input validation.
+- Validation of references between ordered workflow steps.
+- Sequential execution independent of HTTP and database infrastructure.
+- Resolution of workflow inputs and previous step outputs.
+- Stop-on-failure execution semantics.
+- Run and step deadlines using Go contexts.
+- Execution recording through a persistence-independent interface.
+- Automated tests for successful execution, failed execution,
+  invalid definitions, invalid inputs, timeouts and recording failures.
+- Two unrelated workflow examples executed through the same engine.
 
-The workflow engine, background worker, authentication, workflow APIs
-and execution persistence logic are not yet implemented.
+The workflow engine is currently exercised through automated tests.
+
+Database-backed workflow executions, background workers,
+workflow management APIs and authentication are not yet implemented.
+Automatic retries and crash recovery are deliberately excluded
+from Phase 1.
 
 ## Technology
 
@@ -328,11 +356,106 @@ and startup reconciliation in later milestones.
 
 Press Ctrl+C in the server terminal to shut it down gracefully.
 
+## Workflow execution engine
+
+The execution engine is independent of HTTP handlers and PostgreSQL.
+
+A workflow definition describes what should execute, in which order,
+and how data moves between steps.
+
+The engine does not contain customer onboarding or support-ticket
+business logic. Individual actions implement that behaviour.
+
+### Execution model
+
+1. Validate the workflow definition against the action registry.
+2. Validate the supplied workflow input.
+3. Resolve the current step's input mappings.
+4. Record the beginning of the step.
+5. Execute the registered action within the applicable deadline.
+6. Validate and record the result.
+7. Make successful outputs available to subsequent steps.
+8. Stop on the first failure or finish with the final step's output.
+
+The engine advances only after the recorder successfully acknowledges
+the preceding step result.
+
+The current recorder used in execution tests is a test double.
+PostgreSQL-backed recording will be introduced in M4.
+
+### Example workflows
+
+#### Customer onboarding
+
+Definition: [onboarding.json](examples/onboarding.json)
+
+The workflow contains four simulated operations:
+
+1. Verify email.
+2. Simulate payment.
+3. Provision account.
+4. Send welcome notification.
+
+In the successful scenario, outputs from earlier steps are supplied
+to later steps.
+
+In the failure scenario, account provisioning fails, earlier successful
+results remain available in the recorded execution evidence, and the
+welcome action is never invoked.
+
+All operations are simulated. No real payment, email or account
+provisioning takes place.
+
+#### Support ticket
+
+Definition: [support-ticket.json](examples/support-ticket.json)
+
+This workflow uses the configurable select action to transform
+workflow inputs and previous step outputs into a ticket preview.
+
+Both workflows use the same execution engine without workflow-specific
+changes to its orchestration logic.
+
+### Design decisions
+
+- **Separation of concerns:** Workflow validation, orchestration and
+  action implementations have different responsibilities.
+- **Registry-based dispatch:** Actions are resolved using registered
+  names and operations rather than hardcoded workflow-specific logic.
+- **Dependency inversion:** The execution engine depends on a recording
+  interface rather than a concrete database implementation.
+- **Fail-fast execution:** Invalid definitions and execution inputs
+  are rejected before actions execute.
+- **Explicit failure handling:** An action failure is distinguished
+  from a failure to record execution state.
+- **Bounded execution:** Go contexts carry cancellation and deadlines.
+  Actions must cooperate with cancellation.
+
+### Test the engine
+
+From the repository root:
+
+```cmd
+cd backend
+go test -count=1 -v ./internal/action ./internal/workflow ./internal/engine
+```
+
+These tests do not require a running PostgreSQL instance or HTTP server.
+
+### Current limitations
+
+- Workflows execute sequentially.
+- Action execution is restricted to registered implementations.
+- Execution tests use an in-memory recording test double.
+- No database-backed execution history or background worker exists yet.
+- No public HTTP endpoint starts workflow executions yet.
+- No automatic retries, resume, branching or crash recovery.
+
 ## Development milestones
 
 - [x] M1 — Go HTTP server and automated endpoint tests
 - [x] M2 — PostgreSQL schema, migrations and restricted connectivity
-- [ ] M3 — Generic sequential workflow engine
+- [x] M3 — Generic sequential workflow engine
 - [ ] M4 — Persisted executions and background worker
 - [ ] M5 — Workflow authoring and execution APIs
 - [ ] M6 — Authentication, isolation and sandbox limits
