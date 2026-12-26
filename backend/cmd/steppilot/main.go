@@ -9,6 +9,9 @@ import (
 	"os"
 	"os/signal"
 	"time"
+
+	"github.com/sujalkyal/step-pilot/backend/internal/config"
+	"github.com/sujalkyal/step-pilot/backend/internal/postgres"
 )
 
 func main() {
@@ -32,12 +35,45 @@ func newHandler() http.Handler {
 		_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
 	})
 
+	mux.HandleFunc("GET /readyz", func(
+		w http.ResponseWriter,
+		r *http.Request,
+	) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusServiceUnavailable)
+		_, _ = w.Write([]byte("{\"status\":\"unavailable\"}\n"))
+	})
+
 	return mux
 }
 
 func serve() error {
+	cfg, err := config.Load()
+	if err != nil {
+		return fmt.Errorf("load configuration: %w", err)
+	}
+
+	startupCtx, cancel := context.WithTimeout(
+		context.Background(),
+		5*time.Second,
+	)
+
+	pool, err := postgres.Open(startupCtx, cfg)
+	cancel()
+
+	if err != nil {
+		return fmt.Errorf("initialize database: %w", err)
+	}
+
+	defer pool.Close()
+
+	slog.Info(
+		"PostgreSQL connection verified",
+		"max_connections", cfg.DBMaxConns,
+	)
+
 	server := &http.Server{
-		Addr:              "127.0.0.1:8080",
+		Addr:              cfg.HTTPAddr,
 		Handler:           newHandler(),
 		ReadHeaderTimeout: 5 * time.Second,
 	}
