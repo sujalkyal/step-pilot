@@ -1,5 +1,17 @@
 \set ON_ERROR_STOP on
 
+DO $database_guard$
+BEGIN
+    IF current_database() NOT IN (
+        'steppilot',
+        'steppilot_test'
+    ) OR current_user <> 'postgres' THEN
+        RAISE EXCEPTION
+            'Unexpected bootstrap database or administrator';
+    END IF;
+END
+$database_guard$;
+
 -- Create or verify the restricted application role.
 DO $bootstrap$
 DECLARE
@@ -78,8 +90,17 @@ $schema_check$;
 REVOKE ALL ON SCHEMA public FROM PUBLIC;
 REVOKE ALL ON SCHEMA steppilot FROM PUBLIC;
 
-REVOKE ALL ON DATABASE steppilot FROM PUBLIC;
-GRANT CONNECT ON DATABASE steppilot TO steppilot_app;
+SELECT format(
+    'REVOKE ALL ON DATABASE %I FROM PUBLIC',
+    current_database()
+)
+\gexec
+
+SELECT format(
+    'GRANT CONNECT ON DATABASE %I TO steppilot_app',
+    current_database()
+)
+\gexec
 
 GRANT USAGE ON SCHEMA steppilot TO steppilot_app;
 
