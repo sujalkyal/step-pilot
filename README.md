@@ -12,15 +12,17 @@ persistence, retries, idempotency, and failure recovery.
 The orchestration engine is being implemented from scratch rather than
 wrapping an existing workflow orchestration framework.
 
-> **Development status:** Phase 1 — Generic sequential workflow engine.
+> **Development status:** Phase 1 — Persistent workflow execution.
 >
-> The HTTP server, PostgreSQL foundation, restricted database access,
-> workflow definition language, action registry, workflow validation
-> and sequential execution engine are implemented.
+> StepPilot implements a generic sequential workflow engine,
+> PostgreSQL-backed execution persistence, a database-backed FIFO
+> queue, a background worker and ordered execution history.
 >
-> The engine is verified through automated tests and currently executes
-> independently of HTTP and PostgreSQL. Persistent workflow executions,
-> background workers and workflow management APIs are not yet implemented.
+> Successful, failed and interrupted workflows are verified through
+> automated integration tests against PostgreSQL.
+>
+> Workflow management APIs, authentication and public deployment
+> are not yet implemented.
 
 ## Project goals
 
@@ -53,8 +55,10 @@ step-pilot/
 │   ├── internal/
 │   │   ├── action/          # Action registry and implementations
 │   │   ├── config/          # Runtime configuration
-│   │   ├── engine/          # Sequential execution and value resolution
-│   │   ├── postgres/        # Database connection management
+│   │   ├── engine/          # Sequential workflow execution
+│   │   ├── postgres/        # Database connections and transactions
+│   │   ├── run/             # Admission, persistence and execution history
+│   │   ├── worker/          # Background execution worker
 │   │   └── workflow/        # Workflow definitions and validation
 │   ├── go.mod
 │   └── go.sum
@@ -103,13 +107,32 @@ step-pilot/
 - Automated tests for successful execution, failed execution,
   invalid definitions, invalid inputs, timeouts and recording failures.
 - Two unrelated workflow examples executed through the same engine.
+- Transactional workflow admission.
+- PostgreSQL-backed FIFO execution queue.
+- Concurrency-safe queue admission limits.
+- Visitor execution rate limits at the admission layer.
+- Background workflow execution using a single worker.
+- Persistent logical step and attempt history.
+- Guarded execution state transitions.
+- Transactionally ordered execution events.
+- Actor-scoped execution-detail retrieval.
+- Consistent execution-history snapshots using REPEATABLE READ.
+- Startup reconciliation of unfinished queued and running executions.
+- Worker-aware readiness and graceful shutdown.
+- Fail-stop behaviour after detected storage failures.
+- PostgreSQL integration tests for execution persistence,
+  concurrent admission and simulated restart conditions.
 
 The workflow engine is currently exercised through automated tests.
 
-Database-backed workflow executions, background workers,
-workflow management APIs and authentication are not yet implemented.
-Automatic retries and crash recovery are deliberately excluded
-from Phase 1.
+Workflow execution and persistence are implemented and exercised
+through automated integration tests.
+
+Workflow authoring, execution HTTP APIs and authentication are
+not yet exposed to external clients.
+
+Automatic retries, execution resumption and durable crash recovery
+are deliberately excluded from Phase 1.
 
 ## Technology
 
@@ -343,16 +366,20 @@ Check readiness:
 curl.exe -i http://127.0.0.1:8080/readyz
 ```
 
-Expected at the current development milestone: HTTP 503.
+A freshly migrated development database does not contain an
+initialized project or a pinned demonstration version.
 
-```json
-{"status":"unavailable"}
-```
+In this state, the HTTP server remains alive, but execution readiness
+returns HTTP 503 and the background worker is disabled.
 
-The application is alive, but it is not ready to execute workflows.
+An initialized application becomes ready only after successful
+startup reconciliation and worker initialization.
 
-Readiness will require completed initialization, an available worker
-and startup reconciliation in later milestones.
+The integration test suite verifies HTTP 200 readiness with a
+synthetic initialized project.
+
+Detected storage failures disable readiness and stop new worker
+claims. The worker is not restarted automatically in Phase 1.
 
 Press Ctrl+C in the server terminal to shut it down gracefully.
 
@@ -380,8 +407,16 @@ business logic. Individual actions implement that behaviour.
 The engine advances only after the recorder successfully acknowledges
 the preceding step result.
 
-The current recorder used in execution tests is a test double.
-PostgreSQL-backed recording will be introduced in M4.
+Engine unit tests use an in-memory recording test double.
+
+The running application uses a PostgreSQL-backed recorder implementing
+the same interface.
+
+The recorder persists logical step transitions, individual attempts,
+outputs, errors and ordered events in short database transactions.
+
+The engine does not advance until the preceding result transaction
+has committed successfully.
 
 ### Example workflows
 
@@ -444,19 +479,217 @@ These tests do not require a running PostgreSQL instance or HTTP server.
 
 ### Current limitations
 
-- Workflows execute sequentially.
-- Action execution is restricted to registered implementations.
-- Execution tests use an in-memory recording test double.
-- No database-backed execution history or background worker exists yet.
-- No public HTTP endpoint starts workflow executions yet.
-- No automatic retries, resume, branching or crash recovery.
+- One application process and one sequential execution worker.
+- Workflows execute one ordered path at a time.
+- Actions are restricted to registered implementations.
+- All demonstration operations are simulated.
+- Workflow execution and management HTTP APIs are not yet exposed.
+- Authentication and complete session protection are not yet implemented.
+- Previously unfinished executions become interrupted on startup.
+- No automatic retries, resumption, branching or durable crash recovery.
+- No exactly-once external side-effect guarantee.
+- No production deployment or measured performance claims.
+
+## Persistent execution architecture
+
+```mermaid
+flowchart TD
+    A[Run admission] --> B[(PostgreSQL queued runs)]
+    B --> C[Background worker]
+    C --> D[Sequential execution engine]
+    D --> E[Action registry]
+    D --> F[PostgreSQL recorder]
+    F --> G[(Runs, steps, attempts and events)]
+    H[Authorized execution detail] --> G
+    I[Startup reconciliation] --> B
+```
+
+### Execution lifecycle
+
+A workflow execution progresses through the following states:
+
+- `queued`
+- `running`
+- `succeeded`, `failed` or `interrupted`
+
+Admission creates the queued execution, waiting logical steps and
+initial event in one database transaction.
+
+The PostgreSQL runs table also acts as the work queue. The worker
+claims the oldest queued execution using row-level locking.
+
+The worker invokes the existing sequential engine without keeping
+a database transaction open during action execution.
+
+Each step start and result is persisted atomically with its attempt
+record and corresponding execution events.
+
+A failed step closes all remaining untouched steps as `not_run`.
+
+### Concurrency and consistency
+
+Admission transactions lock the singleton project row before
+checking capacity and visitor limits.
+
+This prevents concurrent requests from exceeding the configured
+queue capacity.
+
+Execution transitions lock the parent run before its child records.
+Guarded writes reject unexpected state changes.
+
+Execution detail is loaded inside a read-only REPEATABLE READ
+transaction so that the run, steps, attempts and events represent
+one consistent database snapshot.
+
+### Startup reconciliation
+
+Before enabling execution, the application examines unfinished
+executions from an earlier process.
+
+Completed executions remain unchanged.
+
+For a previously running execution:
+
+- Committed successful steps are preserved.
+- An active step and attempt become `interrupted`.
+- Waiting steps become `not_run`.
+- The overall execution becomes `interrupted`.
+
+Previously queued executions are also interrupted without inventing
+a start time or execution attempts.
+
+Reconciliation processes each run in a separate transaction.
+
+This is preservation of durable execution evidence, not automatic
+execution recovery.
+
+### Operational assumptions
+
+Phase 1 requires one non-overlapping application instance and
+one background worker.
+
+Stop the previous instance before starting another instance.
+
+Detected storage failures or uncertain persistence halt further
+worker claims and disable readiness. A controlled restart is required.
+
+Graceful shutdown stops new claims and allows in-flight execution
+to finish within cooperative action deadlines and bounded
+database operations.
+
+## PostgreSQL integration tests
+
+Integration tests use a dedicated disposable PostgreSQL database
+named `steppilot_test`.
+
+Never run the integration fixture against development or hosted
+application data.
+
+### Prepare the test database
+
+From the repository root, create the database once:
+
+```cmd
+psql -h 127.0.0.1 -p 5433 -U postgres -d steppilot -v ON_ERROR_STOP=1 -c "CREATE DATABASE steppilot_test;"
+```
+
+Bootstrap its schema:
+
+```cmd
+psql -h 127.0.0.1 -p 5433 -U postgres -d steppilot_test -v ON_ERROR_STOP=1 -f db\bootstrap.sql
+```
+
+Apply the existing Goose migration using the same administrative
+migration procedure documented above, but targeting `steppilot_test`
+instead of `steppilot`.
+
+Use a private temporary administrator password file and remove it
+after migration. Do not pass passwords in command arguments.
+
+Create `.local/test-runtime.pgpass` with the following format:
+
+```text
+127.0.0.1:5433:steppilot_test:steppilot_app:YOUR_APPLICATION_PASSWORD
+```
+
+Restrict access to this file.
+
+Configure the test environment from the repository root:
+
+```cmd
+set "PGPASSWORD="
+set "PGSERVICE="
+set "PGPASSFILE=%CD%\.local\test-runtime.pgpass"
+set "TEST_DATABASE_URL=postgres://steppilot_app@127.0.0.1:5433/steppilot_test?sslmode=disable"
+```
+
+### Reset the fixture
+
+Before each integration test, run the following command from the
+repository root:
+
+```cmd
+psql -h 127.0.0.1 -p 5433 -U postgres -d steppilot_test -v ON_ERROR_STOP=1 -f backend\internal\run\testdata\seed.sql
+```
+
+The fixture clears the application tables in the disposable test
+database and creates a synthetic project, pinned workflow version
+and visitor sessions.
+
+A database-name and administrator guard protects normal application
+data from accidental fixture execution.
+
+### Run the tests
+
+From the backend directory:
+
+```cmd
+go test -tags=integration -count=1 -v -run "^TestAdmissionAndClaim$" ./internal/run
+```
+
+Reset the fixture before executing:
+
+```cmd
+go test -tags=integration -count=1 -v -run "^TestPersistentExecution$" ./internal/run
+```
+
+Reset the fixture again before executing:
+
+```cmd
+go test -tags=integration -count=1 -v -run "^TestRuntimeLifecycle$" ./cmd/steppilot
+```
+
+The tests verify:
+
+- Admission validation and actor restrictions.
+- Concurrent queue-capacity enforcement.
+- FIFO claims and ordered events.
+- Successful and failed execution persistence.
+- Preservation of successful outputs after later failures.
+- Rejection of invalid state transitions.
+- Actor-scoped execution-detail retrieval.
+- Startup interruption of unfinished executions without replay.
+- Actual background-worker execution.
+- Readiness behaviour following injected storage unavailability.
+
+The lifecycle test simulates an earlier process disappearing by
+constructing persisted unfinished state and reopening the
+PostgreSQL connection pool.
+
+Storage failure is injected by closing the connection pool.
+These tests are not operating-system crash tests or real network
+outage tests.
+
+The current integration tests are run individually with a fresh
+fixture. A consolidated isolated test lifecycle and CI pipeline
+will be introduced in M7.
 
 ## Development milestones
 
 - [x] M1 — Go HTTP server and automated endpoint tests
 - [x] M2 — PostgreSQL schema, migrations and restricted connectivity
 - [x] M3 — Generic sequential workflow engine
-- [ ] M4 — Persisted executions and background worker
+- [x] M4 — Persisted executions and background worker
 - [ ] M5 — Workflow authoring and execution APIs
 - [ ] M6 — Authentication, isolation and sandbox limits
 - [ ] M7 — Integration tests, CI and hosted database verification

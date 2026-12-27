@@ -2,12 +2,13 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"log/slog"
+	"net"
 	"net/http"
 	"os"
 	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/sujalkyal/step-pilot/backend/internal/config"
@@ -26,7 +27,7 @@ func main() {
 	}
 }
 
-func newHandler() http.Handler {
+func newHandler(ready func() bool) http.Handler {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {
@@ -39,9 +40,22 @@ func newHandler() http.Handler {
 		w http.ResponseWriter,
 		r *http.Request,
 	) {
-		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set(
+			"Content-Type",
+			"application/json",
+		)
+
+		if ready != nil && ready() {
+			w.WriteHeader(http.StatusOK)
+			_, _ = w.Write([]byte("{\"status\":\"ok\"}\n"))
+			return
+		}
+
 		w.WriteHeader(http.StatusServiceUnavailable)
-		_, _ = w.Write([]byte("{\"status\":\"unavailable\"}\n"))
+
+		_, _ = w.Write(
+			[]byte("{\"status\":\"unavailable\"}\n"),
+		)
 	})
 
 	return mux
@@ -49,20 +63,38 @@ func newHandler() http.Handler {
 
 func serve() error {
 	cfg, err := config.Load()
+
 	if err != nil {
-		return fmt.Errorf("load configuration: %w", err)
+		return fmt.Errorf(
+			"load configuration: %w",
+			err,
+		)
 	}
 
-	startupCtx, cancel := context.WithTimeout(
+	ctx, stop := signal.NotifyContext(
 		context.Background(),
+		os.Interrupt,
+		syscall.SIGTERM,
+	)
+	defer stop()
+
+	startupCtx, cancel := context.WithTimeout(
+		ctx,
 		5*time.Second,
 	)
 
-	pool, err := postgres.Open(startupCtx, cfg)
+	pool, err := postgres.Open(
+		startupCtx,
+		cfg,
+	)
+
 	cancel()
 
 	if err != nil {
-		return fmt.Errorf("initialize database: %w", err)
+		return fmt.Errorf(
+			"initialize database: %w",
+			err,
+		)
 	}
 
 	defer pool.Close()
@@ -72,48 +104,23 @@ func serve() error {
 		"max_connections", cfg.DBMaxConns,
 	)
 
-	server := &http.Server{
-		Addr:              cfg.HTTPAddr,
-		Handler:           newHandler(),
-		ReadHeaderTimeout: 5 * time.Second,
-	}
+	listener, err := net.Listen(
+		"tcp",
+		cfg.HTTPAddr,
+	)
 
-	serverErrors := make(chan error, 1)
-
-	go func() {
-		serverErrors <- server.ListenAndServe()
-	}()
-
-	slog.Info("StepPilot server listening", "address", server.Addr)
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt)
-	defer stop()
-
-	select {
-	case err := <-serverErrors:
-		if errors.Is(err, http.ErrServerClosed) {
-			return nil
-		}
-		return err
-
-	case <-ctx.Done():
-		shutdownCtx, cancel := context.WithTimeout(
-			context.Background(),
-			5*time.Second,
+	if err != nil {
+		return fmt.Errorf(
+			"open HTTP listener: %w",
+			err,
 		)
-		defer cancel()
-
-		if err := server.Shutdown(shutdownCtx); err != nil {
-			_ = server.Close()
-			return fmt.Errorf("shutdown HTTP server: %w", err)
-		}
-
-		err := <-serverErrors
-		if err != nil && !errors.Is(err, http.ErrServerClosed) {
-			return err
-		}
-
-		slog.Info("StepPilot server stopped cleanly")
-		return nil
 	}
+
+	defer listener.Close()
+
+	return serveRuntime(
+		ctx,
+		listener,
+		pool,
+	)
 }
