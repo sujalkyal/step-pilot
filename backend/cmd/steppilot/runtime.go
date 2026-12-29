@@ -12,8 +12,10 @@ import (
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sujalkyal/step-pilot/backend/internal/action"
 	"github.com/sujalkyal/step-pilot/backend/internal/engine"
+	"github.com/sujalkyal/step-pilot/backend/internal/httpapi"
 	"github.com/sujalkyal/step-pilot/backend/internal/run"
 	"github.com/sujalkyal/step-pilot/backend/internal/worker"
+	"github.com/sujalkyal/step-pilot/backend/internal/workflow"
 )
 
 // serveRuntime owns the lifetime of the HTTP server and worker.
@@ -26,6 +28,7 @@ func serveRuntime(
 	registry := action.NewRegistry()
 	store := run.New(pool, registry)
 	executor := engine.New(registry)
+	workflowStore := workflow.NewStore(pool, registry)
 
 	var ready atomic.Bool
 	var storageFailed atomic.Bool
@@ -111,8 +114,21 @@ func serveRuntime(
 		return ready.Load() && ctx.Err() == nil
 	}
 
+	handler := newHandler(checkReady)
+
+	handler.Handle(
+		"/api/v1/",
+		httpapi.New(
+			store,
+			workflowStore,
+			registry,
+			checkReady,
+			nil,
+		),
+	)
+
 	server := &http.Server{
-		Handler:           newHandler(checkReady),
+		Handler:           handler,
 		ReadHeaderTimeout: 5 * time.Second,
 		ReadTimeout:       10 * time.Second,
 		WriteTimeout:      10 * time.Second,

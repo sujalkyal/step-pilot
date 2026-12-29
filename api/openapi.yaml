@@ -1,0 +1,2231 @@
+openapi: 3.0.3
+info:
+  title: StepPilot HTTP API
+  version: '1.0.0-m5.3'
+  description: |
+    **Current runtime (M5).** Only the two health checks are public and implemented.
+    The 14 protected operations implement business logic and actor-aware authorization.
+    Integration tests supply trusted actors directly. The running server installs no
+    credential resolver, so every matching protected operation returns 401 before
+    validating IDs, queries or bodies. Its success and business error responses
+    describe behavior behind that boundary. Unregistered paths under /api/v1/,
+    including the four planned session routes, return 404. Unsupported methods on
+    registered paths return 405 with Allow. GET registrations also accept HEAD.
+
+    **Planned authentication (M6).** Security requirements below describe future
+    alternatives. Use exactly one credential. Mixed credentials will be rejected.
+    The server determines project, role and visitor session. An owner cookie or
+    owner API key in Authorization: Bearer grants access only to owner runs.
+    A visitor cookie grants access only to that visitor session's runs. Session
+    creation requires a trusted Origin. Cookie-authenticated POST, PUT and DELETE
+    requests require both a trusted Origin and X-CSRF-Token. Bearer requests
+    need neither browser header and cannot manage browser sessions.
+
+    **Wire format.** Send a single UTF-8 JSON object with Content-Type application/json
+    (optional charset UTF-8). Unknown request fields are rejected. Body limits
+    include the entire encoded request. Timestamps are UTC RFC 3339. Responses
+    under /api/v1/ carry a server-generated X-Request-ID and Cache-Control: no-store.
+    JSON errors repeat that UUID in request_id. If request ID generation itself
+    fails, the middleware returns plain text 503 before setting either header.
+
+    **Pagination.** Use the opaque next_cursor as cursor with the same filters.
+    A null next_cursor ends the list. Empty pages contain items: []. All three
+    paginated routes reject unknown, repeated or empty parameters. Pages are
+    newest first, with descending UUID as the tie breaker.
+
+    **Execution.** The worker processes accepted runs asynchronously. Identical
+    accepted requests can create distinct runs. A run can progress before its
+    first read. Startup reconciliation marks unfinished queued and running runs
+    interrupted, preserving committed evidence without replay or resumption.
+    Retries, idempotency and automatic recovery are planned for Phase 2.
+servers:
+  - url: http://127.0.0.1:8080
+tags:
+  - name: Health
+    description: Public process and execution readiness checks.
+  - name: Sessions
+    description: Planned for M6. The session request and response contracts describe intended Phase 1 behavior. No session handlers exist in M5, and requests to these paths currently return 404.
+  - name: Demo
+    description: Pinned demonstration for owners and visitors. M5 returns 401 externally.
+  - name: Actions
+    description: Owner-only action catalog. M5 returns 401 externally.
+  - name: Workflows
+    description: Owner-only draft management. M5 returns 401 externally.
+  - name: Versions
+    description: Owner-only publication and immutable snapshots. M5 returns 401 externally.
+  - name: Runs
+    description: Actor-scoped history and owner-only private execution. M5 returns 401 externally.
+paths:
+  /livez:
+    get:
+      tags: [Health]
+      operationId: checkLiveness
+      x-implementation-status: implemented
+      summary: Check whether the HTTP process responds
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/Healthy'
+        '405':
+          $ref: '#/components/responses/HealthMethodNotAllowed'
+  /readyz:
+    get:
+      tags: [Health]
+      operationId: checkReadiness
+      x-implementation-status: implemented
+      summary: Check execution readiness
+      description: |
+        Requires an initialized demo pin, completed startup reconciliation,
+        an active worker, a live runtime context and a successful database ping.
+        A failed ping disables readiness and stops the worker.
+      security: []
+      responses:
+        '200':
+          $ref: '#/components/responses/Healthy'
+        '405':
+          $ref: '#/components/responses/HealthMethodNotAllowed'
+        '503':
+          description: Execution unavailable, including on a fresh database without a demo pin.
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [status]
+                properties:
+                  status: {type: string, enum: [unavailable]}
+              example: {status: unavailable}
+
+  /api/v1/sessions/owner:
+    post:
+      tags: [Sessions]
+      operationId: createOwnerSession
+      x-implementation-status: planned
+      summary: Create an owner browser session (M6)
+      description: |
+        Planned for M6. Verify the owner's credentials and issue a browser
+        session cookie. Only a trusted Origin is accepted. Invalid
+        credentials receive a generic authentication failure. Login
+        attempts are throttled separately from visitor session creation.
+
+        The raw session credential is never returned in the JSON body.
+        This route currently returns 404 in M5.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TrustedOrigin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/OwnerSessionRequest'
+      responses:
+        '201':
+          $ref: '#/components/responses/SessionCreated'
+        '400':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '401':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '403':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '415':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '429':
+          $ref: '#/components/responses/SessionThrottled'
+        '503':
+          $ref: '#/components/responses/PlannedSessionFailure'
+
+  /api/v1/sessions/visitor:
+    post:
+      tags: [Sessions]
+      operationId: createVisitorSession
+      x-implementation-status: planned
+      summary: Create a visitor browser session (M6)
+      description: |
+        Planned for M6. Create an isolated visitor session without
+        requiring signup. Only a trusted Origin is accepted.
+        Visitor access expires 24 hours after session issuance.
+        Session issuance is throttled independently of owner login.
+
+        The raw session credential is never returned in the JSON body.
+        This route currently returns 404 in M5.
+      security: []
+      parameters:
+        - $ref: '#/components/parameters/TrustedOrigin'
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/VisitorSessionRequest'
+            example: {}
+      responses:
+        '201':
+          $ref: '#/components/responses/SessionCreated'
+        '400':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '403':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '413':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '415':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '429':
+          $ref: '#/components/responses/SessionThrottled'
+        '503':
+          $ref: '#/components/responses/PlannedSessionFailure'
+
+  /api/v1/session:
+    get:
+      tags: [Sessions]
+      operationId: getSession
+      x-implementation-status: planned
+      summary: Inspect the current browser session (M6)
+      description: |
+        Planned for M6. Require a valid, unexpired and unrevoked
+        owner or visitor session cookie.
+
+        Return the session kind, expiry time and session-bound CSRF
+        token. This allows a browser client to restore its session
+        state after a page refresh.
+
+        API keys cannot inspect browser sessions.
+        This route currently returns 404 in M5.
+      security:
+        - OwnerSession: []
+        - VisitorSession: []
+      responses:
+        '200':
+          description: Current browser session metadata.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Session'
+        '400':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '401':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/PlannedSessionFailure'
+
+    delete:
+      tags: [Sessions]
+      operationId: deleteSession
+      x-implementation-status: planned
+      summary: Revoke the current browser session (M6)
+      description: |
+        Planned for M6. Revoke the authenticated browser session
+        in persistent storage and expire its browser cookie.
+
+        Requires both a trusted Origin and the session-bound CSRF token.
+        API keys cannot revoke browser sessions.
+
+        This route currently returns 404 in M5.
+      security:
+        - OwnerSession: []
+        - VisitorSession: []
+      parameters:
+        - $ref: '#/components/parameters/TrustedOrigin'
+        - $ref: '#/components/parameters/RequiredCSRF'
+      responses:
+        '204':
+          description: Session revoked and cookie expired. No response body.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Set-Cookie:
+              description: Expires the current browser session cookie.
+              schema:
+                type: string
+        '400':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '401':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '403':
+          $ref: '#/components/responses/PlannedSessionFailure'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '503':
+          $ref: '#/components/responses/PlannedSessionFailure'
+
+  /api/v1/demo:
+    get:
+      tags: [Demo]
+      operationId: getDemo
+      x-implementation-status: implemented
+      summary: Read the pinned demonstration
+      description: |
+        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Returns the pinned definition, fixed input and two available scenarios.
+        Publishing another version leaves this pin in place.
+      security:
+        - OwnerSession: []
+        - VisitorSession: []
+        - OwnerKey: []
+      responses:
+        '200':
+          description: Pinned demonstration.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Demo'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/AllowGet'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/demo/runs:
+    post:
+      tags: [Demo]
+      operationId: startDemo
+      x-implementation-status: implemented
+      summary: Queue a pinned demonstration run
+      description: |
+        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Choose a scenario only. The server supplies the version and input.
+        On the sample onboarding workflow, fail_provision fails the third step
+        and leaves the welcome step not_run.
+      security:
+        - OwnerSession: []
+        - VisitorSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
+        - $ref: '#/components/parameters/CookieCSRF'
+      requestBody:
+        $ref: '#/components/requestBodies/DemoRun'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowPost'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/DemoLimit'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/runs:
+    get:
+      tags: [Runs]
+      operationId: listRuns
+      x-implementation-status: implemented
+      summary: List visible runs
+      description: |
+        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Ordered by accepted_at DESC, id DESC. Owners see only owner runs.
+        Visitors see only runs from their own session. Both filters may be combined.
+      security:
+        - OwnerSession: []
+        - VisitorSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+        - $ref: '#/components/parameters/WorkflowFilter'
+        - $ref: '#/components/parameters/StatusFilter'
+      responses:
+        '200':
+          description: Run summaries for the current actor.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/AllowGet'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/runs/{run_id}:
+    parameters:
+      - $ref: '#/components/parameters/RunID'
+    get:
+      tags: [Runs]
+      operationId: getRun
+      x-implementation-status: implemented
+      summary: Inspect a run and its execution history
+      description: |
+        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Returns a consistent snapshot of the original published definition, steps,
+        attempts and events. The first failing step prevents later steps from running.
+        A failed run is a successful HTTP 200 read. Runs outside the actor's scope
+        return 404.
+      security:
+        - OwnerSession: []
+        - VisitorSession: []
+        - OwnerKey: []
+      responses:
+        '200':
+          description: Execution snapshot, including failed and interrupted outcomes.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/RunDetail'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowGet'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/actions:
+    get:
+      tags: [Actions]
+      operationId: listActions
+      x-implementation-status: implemented
+      summary: List registered actions
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Sorted by name, then operation. The four simulated operations have fixed
+        contracts. The select action has dynamic fields and returns empty descriptor
+        arrays. This catalog is unpaginated.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      responses:
+        '200':
+          description: All five registered descriptors.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/ActionCatalog'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/AllowGet'
+        '503':
+          $ref: '#/components/responses/RequestIDFailure'
+
+  /api/v1/workflows:
+    get:
+      tags: [Workflows]
+      operationId: listWorkflows
+      x-implementation-status: implemented
+      summary: List workflow drafts
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Ordered by created_at DESC, id DESC. Names come from the current drafts.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Workflow summaries.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/WorkflowPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/AllowGetPost'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      tags: [Workflows]
+      operationId: createWorkflow
+      x-implementation-status: implemented
+      summary: Create a workflow with an editable draft
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        A project-unique slug and a structurally valid draft create revision 1.
+        An incomplete draft is allowed. A duplicate slug returns 409.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
+        - $ref: '#/components/parameters/CookieCSRF'
+      requestBody:
+        $ref: '#/components/requestBodies/CreateWorkflow'
+      responses:
+        '201':
+          description: Workflow created with latest_version_no set to null.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Location:
+              $ref: '#/components/headers/WorkflowLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/AllowGetPost'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidCreation'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/workflows/{workflow_id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkflowID'
+    get:
+      tags: [Workflows]
+      operationId: getWorkflow
+      x-implementation-status: implemented
+      summary: Read a workflow and its current draft
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Use draft_revision as expected_revision when editing, validating or publishing.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      responses:
+        '200':
+          description: Current draft and publication metadata.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowGet'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/workflows/{workflow_id}/draft:
+    parameters:
+      - $ref: '#/components/parameters/WorkflowID'
+    put:
+      tags: [Workflows]
+      operationId: replaceDraft
+      x-implementation-status: implemented
+      summary: Replace the entire draft
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Supply the current expected_revision. A successful edit increments draft_revision
+        by one. A stale write returns 409. Published versions stay immutable.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
+        - $ref: '#/components/parameters/CookieCSRF'
+      requestBody:
+        $ref: '#/components/requestBodies/ReplaceDraft'
+      responses:
+        '200':
+          description: Saved draft with its new revision.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Workflow'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowPut'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidEdit'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/workflows/{workflow_id}/validate:
+    parameters:
+      - $ref: '#/components/parameters/WorkflowID'
+    post:
+      tags: [Workflows]
+      operationId: validateDraft
+      x-implementation-status: implemented
+      summary: Check a stored revision for publication
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Strict validation reads the stored draft without modifying it. HTTP 200 with
+        valid=false and issues means the check found problems. A stale revision
+        returns 409.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
+        - $ref: '#/components/parameters/CookieCSRF'
+      requestBody:
+        $ref: '#/components/requestBodies/Revision'
+      responses:
+        '200':
+          description: Validation completed. An empty issues array indicates success.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Validation'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowPost'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidRevision'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/workflows/{workflow_id}/versions:
+    parameters:
+      - $ref: '#/components/parameters/WorkflowID'
+    get:
+      tags: [Versions]
+      operationId: listVersions
+      x-implementation-status: implemented
+      summary: List published versions
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Ordered by published_at DESC, id DESC. An accessible workflow without
+        versions returns an empty page. A missing workflow returns 404.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/Limit'
+        - $ref: '#/components/parameters/Cursor'
+      responses:
+        '200':
+          description: Version summaries without definitions.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/VersionPage'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowGetPost'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+    post:
+      tags: [Versions]
+      operationId: publishVersion
+      x-implementation-status: implemented
+      summary: Publish an immutable workflow version
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Locks and strictly validates the expected draft revision. The first version
+        is 1. Each publication increments version_no independently of draft_revision.
+        A stale revision or repeat publication of one source revision returns 409.
+        Publication preserves the demo pin and prior runs' definitions.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
+        - $ref: '#/components/parameters/CookieCSRF'
+      requestBody:
+        $ref: '#/components/requestBodies/Revision'
+      responses:
+        '201':
+          description: Immutable snapshot created.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+            Location:
+              $ref: '#/components/headers/VersionLocation'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Version'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowGetPost'
+        '409':
+          $ref: '#/components/responses/Conflict'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidPublication'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/workflows/{workflow_id}/versions/{version_id}:
+    parameters:
+      - $ref: '#/components/parameters/WorkflowID'
+      - $ref: '#/components/parameters/VersionID'
+    get:
+      tags: [Versions]
+      operationId: getVersion
+      x-implementation-status: implemented
+      summary: Read an immutable workflow version
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Both identifiers must match a published version in the owner's project.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      responses:
+        '200':
+          description: Published definition and source revision.
+          headers:
+            X-Request-ID:
+              $ref: '#/components/headers/RequestID'
+            Cache-Control:
+              $ref: '#/components/headers/NoStore'
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/Version'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowGet'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+  /api/v1/workflows/{workflow_id}/runs:
+    parameters:
+      - $ref: '#/components/parameters/WorkflowID'
+    post:
+      tags: [Runs]
+      operationId: startPrivateRun
+      x-implementation-status: implemented
+      summary: Queue a specific published version
+      description: |
+        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Supply the exact version_id for this workflow and all declared inputs.
+        The private scenario is always normal. A version belonging to a different
+        workflow returns 404. The sample ticket produces a title and severity.
+      security:
+        - OwnerSession: []
+        - OwnerKey: []
+      parameters:
+        - $ref: '#/components/parameters/CookieOrigin'
+        - $ref: '#/components/parameters/CookieCSRF'
+      requestBody:
+        $ref: '#/components/requestBodies/PrivateRun'
+      responses:
+        '202':
+          $ref: '#/components/responses/Accepted'
+        '400':
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
+        '404':
+          $ref: '#/components/responses/NotFound'
+        '405':
+          $ref: '#/components/responses/AllowPost'
+        '413':
+          $ref: '#/components/responses/TooLarge'
+        '415':
+          $ref: '#/components/responses/UnsupportedMedia'
+        '422':
+          $ref: '#/components/responses/InvalidInput'
+        '429':
+          $ref: '#/components/responses/QueueFull'
+        '503':
+          $ref: '#/components/responses/Unavailable'
+
+components:
+  securitySchemes:
+    OwnerSession:
+      type: apiKey
+      in: cookie
+      name: steppilot_session
+      description: Planned M6 owner session. Cookie name is provisional.
+    VisitorSession:
+      type: apiKey
+      in: cookie
+      name: steppilot_session
+      description: Planned M6 visitor session. Same provisional cookie name, server-resolved role.
+    OwnerKey:
+      type: http
+      scheme: bearer
+      bearerFormat: Owner API key
+      description: Planned M6 owner API key. Cannot create, inspect or revoke browser sessions.
+
+  parameters:
+    TrustedOrigin:
+      in: header
+      name: Origin
+      required: true
+      description: M6 requires a trusted browser origin.
+      schema: {type: string}
+    RequiredCSRF:
+      in: header
+      name: X-CSRF-Token
+      required: true
+      description: M6 requires the session CSRF token to revoke a browser session.
+      schema: {type: string}
+    CookieOrigin:
+      in: header
+      name: Origin
+      description: M6 requires a trusted origin for cookie authentication only.
+      schema: {type: string}
+    CookieCSRF:
+      in: header
+      name: X-CSRF-Token
+      description: M6 requires the session CSRF token for cookie authentication only.
+      schema: {type: string}
+    RunID:
+      name: run_id
+      in: path
+      required: true
+      description: The id from a run receipt or run summary.
+      schema:
+        $ref: '#/components/schemas/UUID'
+    WorkflowID:
+      name: workflow_id
+      in: path
+      required: true
+      description: Stable workflow ID shared across revisions and versions.
+      schema:
+        $ref: '#/components/schemas/UUID'
+    VersionID:
+      name: version_id
+      in: path
+      required: true
+      description: Published snapshot ID for the specified workflow.
+      schema:
+        $ref: '#/components/schemas/UUID'
+    Limit:
+      name: limit
+      in: query
+      description: Maximum items to return.
+      schema: {type: integer, minimum: 1, maximum: 50, default: 20}
+    Cursor:
+      name: cursor
+      in: query
+      description: Omit for the first page. Pass the previous next_cursor unchanged to continue.
+      schema: {type: string, minLength: 1, maxLength: 512}
+    WorkflowFilter:
+      name: workflow_id
+      in: query
+      description: Restrict results to runs of this workflow across all versions.
+      schema:
+        $ref: '#/components/schemas/UUID'
+    StatusFilter:
+      name: status
+      in: query
+      description: Restrict results to a single execution state.
+      schema:
+        $ref: '#/components/schemas/RunStatus'
+
+  headers:
+    RequestID:
+      description: Server-generated UUIDv4 for this request.
+      schema:
+        $ref: '#/components/schemas/UUID'
+    NoStore:
+      description: Prevents caching of API responses.
+      schema: {type: string, enum: [no-store]}
+    WorkflowLocation:
+      description: Relative path to the created workflow.
+      schema: {type: string}
+      example: /api/v1/workflows/00000000-0000-4000-8000-000000000010
+    VersionLocation:
+      description: Relative path to the immutable version.
+      schema: {type: string}
+      example: /api/v1/workflows/00000000-0000-4000-8000-000000000010/versions/00000000-0000-4000-8000-000000000011
+
+  requestBodies:
+    DemoRun:
+      required: true
+      description: At most 1024 bytes. A missing, null or unsupported scenario fails admission with 422.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/DemoRunRequest'
+          examples:
+            normal:
+              summary: Complete onboarding successfully
+              value: {scenario: normal}
+            fail_provision:
+              summary: Simulate a provisioning error after successful payment
+              value: {scenario: fail_provision}
+    CreateWorkflow:
+      required: true
+      description: At most 65536 bytes. This example starts an incomplete support-ticket draft.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/CreateWorkflowRequest'
+          example:
+            slug: support-ticket
+            draft:
+              schema_version: 1
+              name: Support ticket
+              description: ''
+              input_fields: {}
+              steps: []
+    ReplaceDraft:
+      required: true
+      description: At most 65536 bytes. Save the complete support-ticket definition over revision 1.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ReplaceDraftRequest'
+          example:
+            expected_revision: 1
+            draft:
+              schema_version: 1
+              name: Support ticket
+              description: Select the topic as a title and pair it with the original severity.
+              input_fields: {topic: string, severity: string}
+              steps:
+                - key: title
+                  label: Select title
+                  action: select
+                  inputs: {title: input.topic}
+                - key: preview
+                  label: Preview ticket
+                  action: select
+                  inputs: {title: steps.title.title, severity: input.severity}
+    Revision:
+      required: true
+      description: At most 1024 bytes. Target the current saved revision.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RevisionRequest'
+          example: {expected_revision: 2}
+    PrivateRun:
+      required: true
+      description: At most 16384 bytes overall. The input object has a separate 8192-byte limit after Go JSON encoding.
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PrivateRunRequest'
+          example:
+            version_id: 00000000-0000-4000-8000-000000000011
+            input: {topic: Cannot sign in, severity: high}
+
+  responses:
+    SessionCreated:
+      description: Planned M6 successful browser session creation.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Set-Cookie:
+          description: |
+            Issues an opaque host-only session cookie with HttpOnly,
+            SameSite protection and Path=/.
+            Secure is required on hosted HTTPS deployments.
+            The provisional cookie name is steppilot_session.
+          schema:
+            type: string
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/Session'
+
+    PlannedSessionFailure:
+      description: |
+        Planned M6 session request failure. Depending on the HTTP
+        status, this may indicate a malformed request, invalid
+        credentials, an expired or revoked session, forbidden browser
+        origin or CSRF token, request body limit, unsupported media
+        type or unavailable service.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PlannedSessionError'
+
+    SessionThrottled:
+      description: Planned M6 session issuance or login rate limit.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          description: Recommended wait before another attempt, in seconds.
+          schema:
+            type: integer
+            minimum: 1
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/PlannedSessionError'
+    Healthy:
+      description: The probe succeeded.
+      content:
+        application/json:
+          schema:
+            type: object
+            required: [status]
+            properties:
+              status: {type: string, enum: [ok]}
+          example: {status: ok}
+    HealthMethodNotAllowed:
+      description: Unsupported probe method. Go returns plain text.
+      headers:
+        Allow:
+          schema: {type: string, enum: ['GET, HEAD']}
+      content:
+        text/plain:
+          schema: {type: string}
+          example: "Method Not Allowed\n"
+    Accepted:
+      description: Admission committed. The receipt records the queued state at acceptance. Follow Location for progress.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Location:
+          description: Relative path to the accepted run.
+          schema: {type: string}
+          example: /api/v1/runs/00000000-0000-4000-8000-000000000012
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/RunReceipt'
+          example:
+            id: 00000000-0000-4000-8000-000000000012
+            version_id: 00000000-0000-4000-8000-000000000011
+            status: queued
+            accepted_at: '2026-12-28T10:32:00Z'
+    BadRequest:
+      description: invalid_request. Malformed JSON, wrong field types, unknown properties, missing required data, invalid UUID or invalid query.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unauthorized:
+      description: unauthorized. Missing or invalid actor. All protected calls to the current runtime return this response.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: unauthorized
+              message: Authentication is required.
+              issues: []
+            request_id: 00000000-0000-4000-8000-000000000020
+    Forbidden:
+      description: forbidden. A visitor attempted an owner-only operation.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    NotFound:
+      description: not_found. The resource is missing or inaccessible, or the path is unregistered in M5.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    AllowGet:
+      description: method_not_allowed. Unsupported method on this path.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Allow:
+          schema: {type: string, enum: ['GET, HEAD']}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    AllowPost:
+      description: method_not_allowed. Unsupported method on this path.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Allow:
+          schema: {type: string, enum: ['POST']}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    AllowGetPost:
+      description: method_not_allowed. Unsupported method on this path.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Allow:
+          schema: {type: string, enum: ['GET, HEAD, POST']}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    AllowPut:
+      description: method_not_allowed. Unsupported method on this path.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Allow:
+          schema: {type: string, enum: ['PUT']}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Conflict:
+      description: conflict. Duplicate workflow slug, stale expected_revision or already published source revision.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    TooLarge:
+      description: request_too_large. The HTTP request body exceeded the limit for this operation.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    UnsupportedMedia:
+      description: unsupported_media_type. Missing or invalid JSON media type or unsupported charset.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InvalidCreation:
+      description: invalid_slug or invalid_definition. The slug or draft violates structural constraints.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InvalidEdit:
+      description: invalid_revision or invalid_definition. Expected revision must be positive and the replacement structurally valid.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InvalidRevision:
+      description: invalid_revision. The expected revision must be positive.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    InvalidPublication:
+      description: invalid_revision for a nonpositive revision or invalid_definition with strict validation issues.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+          example:
+            error:
+              code: invalid_definition
+              message: Fix the workflow validation issues before publishing.
+              issues:
+                - path: /steps/0/inputs/title
+                  code: unavailable_step
+                  message: The referenced step must exist strictly before this step.
+            request_id: 00000000-0000-4000-8000-000000000021
+    InvalidInput:
+      description: invalid_input. Unsupported demo scenario or execution input that violates limits or differs from the version's declared fields.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    DemoLimit:
+      description: queue_full at 10 queued runs or visitor_limit at three starts in the preceding minute for this visitor session.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          description: 1 second for queue_full or 60 seconds for visitor_limit.
+          schema: {type: integer, enum: [1, 60]}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    QueueFull:
+      description: queue_full. The queue already contains 10 runs.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Retry-After:
+          description: 1 second for queue_full.
+          schema: {type: integer, enum: [1]}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+    Unavailable:
+      description: unavailable. Storage, required runtime state or execution readiness is unavailable. Only request ID failure returns plain text without API headers.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+        text/plain:
+          schema: {type: string}
+          example: "request unavailable\n"
+    RequestIDFailure:
+      description: Request ID generation failed before API headers were set.
+      content:
+        text/plain:
+          schema: {type: string}
+          example: "request unavailable\n"
+
+  schemas:
+    OwnerSessionRequest:
+      type: object
+      additionalProperties: false
+      description: Planned M6 owner login request.
+      required: [login, password]
+      properties:
+        login:
+          type: string
+          minLength: 1
+          description: Owner login configured during offline initialization.
+        password:
+          type: string
+          format: password
+          writeOnly: true
+          minLength: 1
+          description: Owner password. Never returned or logged.
+
+    VisitorSessionRequest:
+      type: object
+      additionalProperties: false
+      maxProperties: 0
+      description: Planned M6 visitor session creation request.
+      example: {}
+
+    Session:
+      type: object
+      additionalProperties: false
+      description: |
+        Planned M6 browser session metadata. Does not contain the raw
+        session credential, which is transported using an HttpOnly cookie.
+      required: [kind, expires_at, csrf_token]
+      properties:
+        kind:
+          type: string
+          enum: [owner, visitor]
+        expires_at:
+          $ref: '#/components/schemas/Timestamp'
+        csrf_token:
+          type: string
+          description: Session-bound token required for browser mutations.
+
+    PlannedSessionError:
+      type: object
+      description: |
+        Planned M6 session error envelope. Uses the shared API error
+        structure. Exact authentication-specific error codes will be
+        finalized with the M6 implementation.
+      required: [error, request_id]
+      properties:
+        error:
+          type: object
+          required: [code, message, issues]
+          properties:
+            code:
+              type: string
+            message:
+              type: string
+            issues:
+              $ref: '#/components/schemas/Issues'
+        request_id:
+          $ref: '#/components/schemas/UUID'
+    UUID:
+      type: string
+      format: uuid
+      pattern: '^[0-9a-fA-F]{8}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{4}-[0-9a-fA-F]{12}$'
+    Timestamp:
+      type: string
+      format: date-time
+    NullableTimestamp:
+      type: string
+      format: date-time
+      nullable: true
+    PositiveInteger:
+      type: integer
+      minimum: 1
+    Slug:
+      type: string
+      minLength: 1
+      maxLength: 64
+      pattern: '^[a-z0-9]+(-[a-z0-9]+)*$'
+      description: Unique within the project.
+    Scenario:
+      type: string
+      enum: [normal, fail_provision]
+    DemoRunRequest:
+      type: object
+      additionalProperties: false
+      required: [scenario]
+      properties:
+        scenario:
+          $ref: '#/components/schemas/Scenario'
+    PrivateRunRequest:
+      type: object
+      additionalProperties: false
+      required: [version_id, input]
+      properties:
+        version_id:
+          $ref: '#/components/schemas/UUID'
+        input:
+          $ref: '#/components/schemas/RunInput'
+    RunInput:
+      type: object
+      description: |
+        Supply exactly the fields declared by this version. Use distinct keys
+        and string values without NUL. Go's JSON encoding of this flat object
+        must fit in 8192 bytes. Null and nested objects are invalid.
+      minProperties: 1
+      maxProperties: 16
+      additionalProperties: {type: string}
+    CreateWorkflowRequest:
+      type: object
+      additionalProperties: false
+      required: [slug, draft]
+      properties:
+        slug:
+          $ref: '#/components/schemas/Slug'
+        draft:
+          $ref: '#/components/schemas/Draft'
+    ReplaceDraftRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision, draft]
+      properties:
+        expected_revision:
+          $ref: '#/components/schemas/PositiveInteger'
+        draft:
+          $ref: '#/components/schemas/Draft'
+    RevisionRequest:
+      type: object
+      additionalProperties: false
+      required: [expected_revision]
+      properties:
+        expected_revision:
+          $ref: '#/components/schemas/PositiveInteger'
+
+    Draft:
+      type: object
+      additionalProperties: false
+      description: |
+        Schema version 1. All five properties must exist. Drafts can have empty
+        collections, blank names, incomplete mappings and unresolved references.
+        No duplicate keys in draft objects or maps. Text and keys must exclude
+        NUL. Lengths count Unicode code points. Only published definitions run.
+      required: [schema_version, name, description, input_fields, steps]
+      properties:
+        schema_version: {type: integer, enum: [1]}
+        name: {type: string, maxLength: 100}
+        description: {type: string, maxLength: 499}
+        input_fields:
+          type: object
+          maxProperties: 16
+          additionalProperties: {type: string, enum: [string]}
+        steps:
+          type: array
+          maxItems: 8
+          items:
+            $ref: '#/components/schemas/DraftStep'
+    DraftStep:
+      type: object
+      additionalProperties: false
+      required: [key, label, action, inputs]
+      properties:
+        key: {type: string, maxLength: 32}
+        label: {type: string, maxLength: 99}
+        action: {type: string, enum: [demo, select]}
+        operation:
+          type: string
+          maxLength: 32
+          description: Optional for an unfinished demo step. The select action must omit this property, even when empty.
+        inputs:
+          type: object
+          maxProperties: 16
+          additionalProperties: {type: string, maxLength: 127}
+      oneOf:
+        - type: object
+          properties:
+            action: {type: string, enum: [demo]}
+        - type: object
+          properties:
+            action: {type: string, enum: [select]}
+          not:
+            type: object
+            required: [operation]
+    Definition:
+      description: |
+        Strictly validated immutable version of a draft. Execute steps in array
+        order. Names and labels must contain non-whitespace text. Step keys must
+        be unique. Workflow field and argument names match ^[a-z][a-z0-9_]{0,31}$.
+        Only whole-value references to declared fields or available outputs are
+        allowed. Phase 1 supports no scripts, arbitrary expressions, DAGs,
+        branching or external network destinations.
+      allOf:
+        - $ref: '#/components/schemas/Draft'
+        - type: object
+          properties:
+            name: {type: string, minLength: 1, pattern: '\S'}
+            input_fields: {type: object, minProperties: 1}
+            steps:
+              type: array
+              minItems: 1
+              items:
+                $ref: '#/components/schemas/PublishedStep'
+    StepKey:
+      type: string
+      pattern: '^[a-z][a-z0-9]{0,31}$'
+    Reference:
+      type: string
+      maxLength: 127
+      pattern: '^(input\.[a-z][a-z0-9_]{0,31}|steps\.[a-z][a-z0-9]{0,31}\.[a-z][a-z0-9_]{0,31})$'
+      description: |
+        input.email reads a declared input. steps.verify.customer_id and
+        steps.pay.receipt_id read existing outputs of strictly earlier steps.
+        Self references, forward references, literals and interpolation are invalid.
+    PublishedStep:
+      description: |
+        Each mapping resolves to one string. Demo arguments must match the
+        operation exactly. Select returns its resolved arguments with the same
+        field names and values, so its mapping keys define its outputs.
+      allOf:
+        - $ref: '#/components/schemas/DraftStep'
+        - type: object
+          properties:
+            key:
+              $ref: '#/components/schemas/StepKey'
+            label: {type: string, minLength: 1, pattern: '\S'}
+            inputs:
+              type: object
+              minProperties: 1
+              additionalProperties:
+                $ref: '#/components/schemas/Reference'
+          oneOf:
+            - type: object
+              properties:
+                action: {type: string, enum: [select]}
+            - type: object
+              required: [operation]
+              properties:
+                action: {type: string, enum: [demo]}
+              oneOf:
+                - type: object
+                  description: verify_email produces customer_id.
+                  properties:
+                    operation: {type: string, enum: [verify_email]}
+                    inputs:
+                      type: object
+                      required: [email]
+                      maxProperties: 1
+                - type: object
+                  description: simulate_payment produces receipt_id.
+                  properties:
+                    operation: {type: string, enum: [simulate_payment]}
+                    inputs:
+                      type: object
+                      required: [customer_id, plan]
+                      maxProperties: 2
+                - type: object
+                  description: provision_account produces account_id.
+                  properties:
+                    operation: {type: string, enum: [provision_account]}
+                    inputs:
+                      type: object
+                      required: [customer_id, receipt_id]
+                      maxProperties: 2
+                - type: object
+                  description: send_welcome produces notification_id.
+                  properties:
+                    operation: {type: string, enum: [send_welcome]}
+                    inputs:
+                      type: object
+                      required: [account_id, email]
+                      maxProperties: 2
+
+    ActionField:
+      type: object
+      required: [name, type]
+      properties:
+        name: {type: string, pattern: '^[a-z][a-z0-9_]{0,31}$'}
+        type: {type: string, enum: [string]}
+    Action:
+      type: object
+      required: [name, inputs, outputs]
+      properties:
+        name: {type: string, enum: [demo, select]}
+        operation:
+          type: string
+          description: Present for demo. Omitted for select, whose input and output arrays are empty.
+          enum: [verify_email, simulate_payment, provision_account, send_welcome]
+        inputs:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActionField'
+        outputs:
+          type: array
+          items:
+            $ref: '#/components/schemas/ActionField'
+    ActionCatalog:
+      type: object
+      required: [items]
+      properties:
+        items:
+          type: array
+          items:
+            $ref: '#/components/schemas/Action'
+      example:
+        items:
+          - name: demo
+            operation: provision_account
+            inputs: [{name: customer_id, type: string}, {name: receipt_id, type: string}]
+            outputs: [{name: account_id, type: string}]
+          - name: demo
+            operation: send_welcome
+            inputs: [{name: account_id, type: string}, {name: email, type: string}]
+            outputs: [{name: notification_id, type: string}]
+          - name: demo
+            operation: simulate_payment
+            inputs: [{name: customer_id, type: string}, {name: plan, type: string}]
+            outputs: [{name: receipt_id, type: string}]
+          - name: demo
+            operation: verify_email
+            inputs: [{name: email, type: string}]
+            outputs: [{name: customer_id, type: string}]
+          - name: select
+            inputs: []
+            outputs: []
+    Demo:
+      type: object
+      required: [workflow_id, version_id, version_no, definition, input, scenarios]
+      properties:
+        workflow_id:
+          $ref: '#/components/schemas/UUID'
+        version_id:
+          $ref: '#/components/schemas/UUID'
+        version_no:
+          $ref: '#/components/schemas/PositiveInteger'
+        definition:
+          $ref: '#/components/schemas/Definition'
+        input:
+          type: object
+          required: [email, plan]
+          additionalProperties: false
+          properties:
+            email: {type: string, enum: [demo@example.invalid]}
+            plan: {type: string, enum: [Starter]}
+        scenarios:
+          type: array
+          items:
+            $ref: '#/components/schemas/Scenario'
+          example: [normal, fail_provision]
+      example:
+        workflow_id: 00000000-0000-4000-8000-000000000002
+        version_id: 00000000-0000-4000-8000-000000000003
+        version_no: 1
+        definition:
+          schema_version: 1
+          name: Customer onboarding
+          description: Verify a sample email, simulate payment, provision an account and send a simulated welcome.
+          input_fields: {email: string, plan: string}
+          steps:
+            - key: verify
+              label: Verify email
+              action: demo
+              operation: verify_email
+              inputs: {email: input.email}
+            - key: pay
+              label: Simulate payment
+              action: demo
+              operation: simulate_payment
+              inputs: {customer_id: steps.verify.customer_id, plan: input.plan}
+            - key: provision
+              label: Provision account
+              action: demo
+              operation: provision_account
+              inputs: {customer_id: steps.verify.customer_id, receipt_id: steps.pay.receipt_id}
+            - key: welcome
+              label: Send welcome
+              action: demo
+              operation: send_welcome
+              inputs: {account_id: steps.provision.account_id, email: input.email}
+        input: {email: demo@example.invalid, plan: Starter}
+        scenarios: [normal, fail_provision]
+
+    Issue:
+      type: object
+      required: [path, code, message]
+      properties:
+        path:
+          type: string
+          description: JSON Pointer relative to the definition or request, with zero-based step indexes. Empty for the root.
+        code: {type: string}
+        message: {type: string}
+    Issues:
+      type: array
+      description: Empty array when there are no field-specific issues.
+      items:
+        $ref: '#/components/schemas/Issue'
+    Validation:
+      type: object
+      required: [valid, issues]
+      properties:
+        valid: {type: boolean}
+        issues:
+          $ref: '#/components/schemas/Issues'
+      example:
+        valid: false
+        issues:
+          - path: /steps/0/inputs/title
+            code: unavailable_step
+            message: The referenced step must exist strictly before this step.
+    ErrorResponse:
+      type: object
+      required: [error, request_id]
+      properties:
+        error:
+          type: object
+          required: [code, message, issues]
+          properties:
+            code:
+              type: string
+              enum:
+                - invalid_request
+                - unauthorized
+                - forbidden
+                - not_found
+                - method_not_allowed
+                - conflict
+                - request_too_large
+                - unsupported_media_type
+                - invalid_definition
+                - invalid_input
+                - invalid_revision
+                - invalid_slug
+                - queue_full
+                - visitor_limit
+                - unavailable
+            message: {type: string}
+            issues:
+              $ref: '#/components/schemas/Issues'
+        request_id:
+          $ref: '#/components/schemas/UUID'
+
+    WorkflowMetadata:
+      type: object
+      required: [id, slug, draft_revision, created_at, updated_at, latest_version_no]
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        slug:
+          $ref: '#/components/schemas/Slug'
+        draft_revision:
+          $ref: '#/components/schemas/PositiveInteger'
+        created_at:
+          $ref: '#/components/schemas/Timestamp'
+        updated_at:
+          $ref: '#/components/schemas/Timestamp'
+        latest_version_no:
+          type: integer
+          minimum: 1
+          nullable: true
+          description: Null until the first publication.
+    Workflow:
+      allOf:
+        - $ref: '#/components/schemas/WorkflowMetadata'
+        - type: object
+          required: [draft]
+          properties:
+            draft:
+              $ref: '#/components/schemas/Draft'
+      example:
+        id: 00000000-0000-4000-8000-000000000010
+        slug: support-ticket
+        draft_revision: 1
+        created_at: '2026-12-28T10:30:00Z'
+        updated_at: '2026-12-28T10:30:00Z'
+        latest_version_no: null
+        draft:
+          schema_version: 1
+          name: Support ticket
+          description: ''
+          input_fields: {}
+          steps: []
+    WorkflowSummary:
+      allOf:
+        - $ref: '#/components/schemas/WorkflowMetadata'
+        - type: object
+          required: [name]
+          properties:
+            name: {type: string, maxLength: 100}
+    VersionSummary:
+      type: object
+      required: [id, workflow_id, version_no, source_revision, published_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        workflow_id:
+          $ref: '#/components/schemas/UUID'
+        version_no:
+          $ref: '#/components/schemas/PositiveInteger'
+        source_revision:
+          $ref: '#/components/schemas/PositiveInteger'
+        published_at:
+          $ref: '#/components/schemas/Timestamp'
+    Version:
+      allOf:
+        - $ref: '#/components/schemas/VersionSummary'
+        - type: object
+          required: [definition]
+          properties:
+            definition:
+              $ref: '#/components/schemas/Definition'
+      example:
+        id: 00000000-0000-4000-8000-000000000011
+        workflow_id: 00000000-0000-4000-8000-000000000010
+        version_no: 1
+        source_revision: 2
+        published_at: '2026-12-28T10:31:00Z'
+        definition:
+          schema_version: 1
+          name: Support ticket
+          description: Select the topic as a title and pair it with the original severity.
+          input_fields: {topic: string, severity: string}
+          steps:
+            - key: title
+              label: Select title
+              action: select
+              inputs: {title: input.topic}
+            - key: preview
+              label: Preview ticket
+              action: select
+              inputs: {title: steps.title.title, severity: input.severity}
+
+    RunReceipt:
+      type: object
+      required: [id, version_id, status, accepted_at]
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        version_id:
+          $ref: '#/components/schemas/UUID'
+        status: {type: string, enum: [queued]}
+        accepted_at:
+          $ref: '#/components/schemas/Timestamp'
+    RunStatus:
+      type: string
+      enum: [queued, running, succeeded, failed, interrupted]
+    RunSummary:
+      type: object
+      required:
+        - id
+        - workflow_id
+        - workflow_name
+        - version_id
+        - version_no
+        - scenario
+        - status
+        - accepted_at
+        - started_at
+        - finished_at
+      properties:
+        id:
+          $ref: '#/components/schemas/UUID'
+        workflow_id:
+          $ref: '#/components/schemas/UUID'
+        workflow_name:
+          type: string
+          description: Name from the executed version.
+        version_id:
+          $ref: '#/components/schemas/UUID'
+        version_no:
+          $ref: '#/components/schemas/PositiveInteger'
+        scenario:
+          $ref: '#/components/schemas/Scenario'
+        status:
+          $ref: '#/components/schemas/RunStatus'
+        accepted_at:
+          $ref: '#/components/schemas/Timestamp'
+        started_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+        finished_at:
+          $ref: '#/components/schemas/NullableTimestamp'
+    NullableValues:
+      type: object
+      nullable: true
+      additionalProperties: {type: string}
+    ExecutionError:
+      type: object
+      description: Both fields are null in the absence of a recorded failure or interruption.
+      required: [error_code, error_message]
+      properties:
+        error_code: {type: string, nullable: true}
+        error_message: {type: string, nullable: true}
+    RunDetail:
+      description: |
+        Steps follow the published order. Events follow seq. Output is the final
+        step's output on success and null otherwise. A queued run interrupted
+        at startup has null started_at. Only terminal runs have finished_at.
+      allOf:
+        - $ref: '#/components/schemas/RunSummary'
+        - $ref: '#/components/schemas/ExecutionError'
+        - type: object
+          required: [definition, input, output, steps, events]
+          properties:
+            definition:
+              $ref: '#/components/schemas/Definition'
+            input:
+              $ref: '#/components/schemas/RunInput'
+            output:
+              $ref: '#/components/schemas/NullableValues'
+            steps:
+              type: array
+              minItems: 1
+              maxItems: 8
+              items:
+                $ref: '#/components/schemas/Step'
+            events:
+              type: array
+              minItems: 1
+              maxItems: 19
+              items:
+                $ref: '#/components/schemas/Event'
+      example:
+        id: 00000000-0000-4000-8000-000000000012
+        workflow_id: 00000000-0000-4000-8000-000000000010
+        workflow_name: Support ticket
+        version_id: 00000000-0000-4000-8000-000000000011
+        version_no: 1
+        scenario: normal
+        status: succeeded
+        accepted_at: '2026-12-28T10:32:00Z'
+        started_at: '2026-12-28T10:32:01Z'
+        finished_at: '2026-12-28T10:32:01.050Z'
+        definition:
+          schema_version: 1
+          name: Support ticket
+          description: Select the topic as a title and pair it with the original severity.
+          input_fields: {topic: string, severity: string}
+          steps:
+            - key: title
+              label: Select title
+              action: select
+              inputs: {title: input.topic}
+            - key: preview
+              label: Preview ticket
+              action: select
+              inputs: {title: steps.title.title, severity: input.severity}
+        input: {topic: Cannot sign in, severity: high}
+        output: {title: Cannot sign in, severity: high}
+        error_code: null
+        error_message: null
+        steps:
+          - step_key: title
+            position: 1
+            label: Select title
+            status: succeeded
+            resolved_input: {title: Cannot sign in}
+            output: {title: Cannot sign in}
+            error_code: null
+            error_message: null
+            started_at: '2026-12-28T10:32:01.010Z'
+            finished_at: '2026-12-28T10:32:01.020Z'
+            attempts:
+              - attempt_no: 1
+                status: succeeded
+                error_code: null
+                error_message: null
+                started_at: '2026-12-28T10:32:01.010Z'
+                finished_at: '2026-12-28T10:32:01.019Z'
+          - step_key: preview
+            position: 2
+            label: Preview ticket
+            status: succeeded
+            resolved_input: {title: Cannot sign in, severity: high}
+            output: {title: Cannot sign in, severity: high}
+            error_code: null
+            error_message: null
+            started_at: '2026-12-28T10:32:01.030Z'
+            finished_at: '2026-12-28T10:32:01.040Z'
+            attempts:
+              - attempt_no: 1
+                status: succeeded
+                error_code: null
+                error_message: null
+                started_at: '2026-12-28T10:32:01.030Z'
+                finished_at: '2026-12-28T10:32:01.039Z'
+        events:
+          - seq: 1
+            event_type: run.queued
+            step_key: null
+            message: Workflow execution accepted.
+            occurred_at: '2026-12-28T10:32:00.001Z'
+          - seq: 2
+            event_type: run.started
+            step_key: null
+            message: Workflow execution started.
+            occurred_at: '2026-12-28T10:32:01.001Z'
+          - seq: 3
+            event_type: step.started
+            step_key: title
+            message: Step execution started.
+            occurred_at: '2026-12-28T10:32:01.011Z'
+          - seq: 4
+            event_type: step.succeeded
+            step_key: title
+            message: Step completed successfully.
+            occurred_at: '2026-12-28T10:32:01.021Z'
+          - seq: 5
+            event_type: step.started
+            step_key: preview
+            message: Step execution started.
+            occurred_at: '2026-12-28T10:32:01.031Z'
+          - seq: 6
+            event_type: step.succeeded
+            step_key: preview
+            message: Step completed successfully.
+            occurred_at: '2026-12-28T10:32:01.041Z'
+          - seq: 7
+            event_type: run.succeeded
+            step_key: null
+            message: Workflow execution completed successfully.
+            occurred_at: '2026-12-28T10:32:01.051Z'
+    Step:
+      description: |
+        One-based position. Unresolved input and unsuccessful output are null.
+        Waiting steps have no timestamps. A not_run step has a closure time,
+        null started_at and no attempts. Earlier successful outputs survive failure.
+      allOf:
+        - $ref: '#/components/schemas/ExecutionError'
+        - type: object
+          required: [step_key, position, label, status, resolved_input, output, started_at, finished_at, attempts]
+          properties:
+            step_key:
+              $ref: '#/components/schemas/StepKey'
+            position: {type: integer, minimum: 1, maximum: 8}
+            label: {type: string, minLength: 1, maxLength: 99}
+            status:
+              type: string
+              enum: [waiting, running, succeeded, failed, interrupted, not_run]
+            resolved_input:
+              $ref: '#/components/schemas/NullableValues'
+            output:
+              $ref: '#/components/schemas/NullableValues'
+            started_at:
+              $ref: '#/components/schemas/NullableTimestamp'
+            finished_at:
+              $ref: '#/components/schemas/NullableTimestamp'
+            attempts:
+              type: array
+              maxItems: 1
+              description: Ordered by attempt_no. Phase 1 records one attempt per started step.
+              items:
+                $ref: '#/components/schemas/Attempt'
+    Attempt:
+      allOf:
+        - $ref: '#/components/schemas/ExecutionError'
+        - type: object
+          required: [attempt_no, status, started_at, finished_at]
+          properties:
+            attempt_no:
+              $ref: '#/components/schemas/PositiveInteger'
+            status: {type: string, enum: [running, succeeded, failed, interrupted]}
+            started_at:
+              $ref: '#/components/schemas/Timestamp'
+            finished_at:
+              $ref: '#/components/schemas/NullableTimestamp'
+    Event:
+      type: object
+      required: [seq, event_type, step_key, message, occurred_at]
+      properties:
+        seq: {type: integer, format: int64, minimum: 1}
+        event_type:
+          type: string
+          enum:
+            - run.queued
+            - run.started
+            - run.succeeded
+            - run.failed
+            - run.interrupted
+            - step.started
+            - step.succeeded
+            - step.failed
+            - step.not_run
+            - step.interrupted
+        step_key:
+          type: string
+          nullable: true
+          description: Null for run-level events.
+        message: {type: string}
+        occurred_at:
+          $ref: '#/components/schemas/Timestamp'
+      example:
+        seq: 1
+        event_type: run.queued
+        step_key: null
+        message: Workflow execution accepted.
+        occurred_at: '2026-12-28T10:32:00Z'
+
+    NextCursor:
+      type: string
+      nullable: true
+      maxLength: 512
+      description: Opaque continuation token, null on the last page.
+    WorkflowPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/WorkflowSummary'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    VersionPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/VersionSummary'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+    RunPage:
+      type: object
+      required: [items, next_cursor]
+      properties:
+        items:
+          type: array
+          maxItems: 50
+          items:
+            $ref: '#/components/schemas/RunSummary'
+        next_cursor:
+          $ref: '#/components/schemas/NextCursor'
+      example:
+        items:
+          - id: 00000000-0000-4000-8000-000000000012
+            workflow_id: 00000000-0000-4000-8000-000000000010
+            workflow_name: Support ticket
+            version_id: 00000000-0000-4000-8000-000000000011
+            version_no: 1
+            scenario: normal
+            status: queued
+            accepted_at: '2026-12-28T10:32:00Z'
+            started_at: null
+            finished_at: null
+        next_cursor: null

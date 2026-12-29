@@ -1,0 +1,7 @@
+{
+  "version_id": "REPLACE_WITH_PUBLISHED_VERSION_UUID",
+  "input": {
+    "topic": "Cannot sign in",
+    "severity": "high"
+  }
+}

@@ -27,7 +27,7 @@ func main() {
 	}
 }
 
-func newHandler(ready func() bool) http.Handler {
+func newHandler(ready func() bool) *http.ServeMux {
 	mux := http.NewServeMux()
 
 	mux.HandleFunc("GET /livez", func(w http.ResponseWriter, r *http.Request) {

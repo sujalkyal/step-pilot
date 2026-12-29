@@ -15,7 +15,7 @@ func (s *Store) GetDetail(
 	actor Actor,
 	runID string,
 ) (Detail, error) {
-	if !actor.valid() {
+	if !actor.Valid() {
 		return Detail{}, ErrInvalidActor
 	}
 
