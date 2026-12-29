@@ -3,6 +3,7 @@ package workflow
 import (
 	"encoding/json"
 	"errors"
+	"strings"
 	"unicode/utf8"
 )
 
@@ -36,9 +37,11 @@ func ValidateValueObject(values map[string]string) error {
 
 	for key, value := range values {
 		if !utf8.ValidString(key) ||
-			!utf8.ValidString(value) {
+			!utf8.ValidString(value) ||
+			strings.ContainsRune(key, 0) ||
+			strings.ContainsRune(value, 0) {
 			return errors.New(
-				"values must contain valid UTF-8 text",
+				"values must contain valid supported text",
 			)
 		}
 	}

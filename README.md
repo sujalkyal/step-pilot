@@ -12,17 +12,16 @@ persistence, retries, idempotency, and failure recovery.
 The orchestration engine is being implemented from scratch rather than
 wrapping an existing workflow orchestration framework.
 
-> **Development status:** Phase 1 — Persistent workflow execution.
+> **Development status:** Phase 1 — M5 workflow authoring and execution APIs.
 >
-> StepPilot implements a generic sequential workflow engine,
-> PostgreSQL-backed execution persistence, a database-backed FIFO
-> queue, a background worker and ordered execution history.
+> StepPilot stores editable drafts, validates and publishes immutable
+> versions, and runs sequential workflows through a PostgreSQL-backed
+> FIFO queue and background worker.
 >
-> Successful, failed and interrupted workflows are verified through
-> automated integration tests against PostgreSQL.
->
-> Workflow management APIs, authentication and public deployment
-> are not yet implemented.
+> **Authentication is pending M6.** The running server returns HTTP 401
+> for all 14 protected operations. The two health checks are public.
+> See the [OpenAPI 3.0.3 contract](api/openapi.yaml) for the implemented
+> routes and four planned session operations.
 
 ## Project goals
 
@@ -49,6 +48,8 @@ only when justified by actual requirements.
 
 ```text
 step-pilot/
+├── api/
+│   └── openapi.yaml         # HTTP contract and examples
 ├── backend/
 │   ├── cmd/
 │   │   └── steppilot/       # Application entry point
@@ -56,10 +57,13 @@ step-pilot/
 │   │   ├── action/          # Action registry and implementations
 │   │   ├── config/          # Runtime configuration
 │   │   ├── engine/          # Sequential workflow execution
+│   │   ├── httpapi/         # HTTP handlers and actor checks
+│   │   ├── identity/        # Actor and ownership rules
+│   │   ├── page/            # Cursor pagination
 │   │   ├── postgres/        # Database connections and transactions
 │   │   ├── run/             # Admission, persistence and execution history
 │   │   ├── worker/          # Background execution worker
-│   │   └── workflow/        # Workflow definitions and validation
+│   │   └── workflow/        # Drafts, validation and publication
 │   ├── go.mod
 │   └── go.sum
 ├── db/
@@ -69,7 +73,10 @@ step-pilot/
 │   └── schema.md            # Database data dictionary
 ├── examples/
 │   ├── onboarding.json      # Customer onboarding workflow
-│   └── support-ticket.json  # Support-ticket workflow
+│   ├── support-ticket.json  # Support-ticket workflow
+│   ├── normal.json          # Successful demo request
+│   ├── fail-provision.json  # Demo failure request
+│   └── ticket-run.json      # Private run request template
 ├── compose.yaml
 ├── .env.example
 ├── .gitignore
@@ -123,16 +130,48 @@ step-pilot/
 - PostgreSQL integration tests for execution persistence,
   concurrent admission and simulated restart conditions.
 
-The workflow engine is currently exercised through automated tests.
+## HTTP API
 
-Workflow execution and persistence are implemented and exercised
-through automated integration tests.
+The [OpenAPI contract](api/openapi.yaml) covers 16 implemented operations
+and four planned M6 session operations. The Go integration tests supply
+trusted actors directly. The server has no credential resolver yet, so
+protected requests receive `401` before body validation. Client headers
+cannot establish identity. The planned session paths currently return `404`.
 
-Workflow authoring, execution HTTP APIs and authentication are
-not yet exposed to external clients.
+| Access | Operations |
+|---|---|
+| Public | Check liveness and readiness |
+| Owner or visitor | Read and run the pinned demo, list runs and inspect a run |
+| Owner only | Browse actions, manage drafts, validate, publish, read versions and start private runs |
 
-Automatic retries, execution resumption and durable crash recovery
-are deliberately excluded from Phase 1.
+The HTTP handlers and stores enforce actor scope. Owners see only owner
+runs. Each visitor sees only runs from that visitor session. A request for
+another actor's run returns `404`. Run, workflow and version lists return
+`items` and `next_cursor`, newest first. The default page size is 20
+(range 1–50). A null cursor ends the list.
+
+### Create → Edit → Validate → Publish → Execute → Inspect
+
+1. **Create** a workflow with a unique slug and a schema-version-1 draft.
+   An incomplete draft can have empty `input_fields` and `steps`. Creation
+   returns `201`, a `Location` and `draft_revision` 1.
+2. **Edit** by replacing the complete draft. Send its current revision as
+   `expected_revision`. Each save increments the revision. Stale edits,
+   validation requests and publications return `409`.
+3. **Validate** the saved revision without changing it. Check `valid` and
+   `issues` even on `200`. For example, a reference to a later step can
+   be saved but fails strict validation.
+4. **Publish** the expected revision. The server checks it again and
+   returns `201` with the immutable version and its `Location`. Draft revision
+   3 can become version 1. Republishing that revision returns `409`.
+   Publishing leaves the demo pin and historical run definitions intact.
+5. **Execute** a private workflow by supplying its published `version_id`
+   and exact string inputs. Demo starts take only a scenario. A `202`
+   receipt confirms admission. Identical requests can create separate runs.
+6. **Inspect** the run at the receipt's `Location`. The worker may have
+   advanced by the first read. A successful read returns `200` even for
+   a failed run. Inspect step outputs, attempts and ordered events to
+   identify the failure and the steps closed as `not_run`.
 
 ## Technology
 
@@ -245,26 +284,21 @@ Create a private local directory:
 if not exist .local mkdir .local
 ```
 
-Create `.local/migration.pgpass` using a local editor.
-
-Its contents must follow this format:
-
-```text
-127.0.0.1:5433:steppilot:postgres:YOUR_ADMIN_PASSWORD
-```
-
-Replace the placeholder privately with the actual administrator
-password. Escape colons and backslashes in the password with a
-backslash.
+Use a local editor to create a temporary PostgreSQL password file in
+`.local`. Enter one line with five colon-separated fields in order
+(`127.0.0.1`, `5433`, `steppilot`, `postgres`, and the administrator
+password). Escape colons and backslashes in the password with a backslash.
 
 Restrict file access to your Windows account. The `.local/` directory
 is excluded from Git.
 
-Configure the temporary migration environment:
+Configure the temporary migration environment. At each password-file
+prompt below, enter the full path without surrounding quotes.
 
 ```cmd
 set "PGPASSWORD="
-set "PGPASSFILE=%CD%\.local\migration.pgpass"
+set "PGPASSFILE="
+set /p "PGPASSFILE=Temporary migration password file path: "
 set "GOOSE_DRIVER=postgres"
 set "GOOSE_DBSTRING=postgres://postgres@127.0.0.1:5433/steppilot?sslmode=disable"
 ```
@@ -276,15 +310,15 @@ goose -env=none -dir db/migrations -table steppilot.goose_db_version up
 goose -env=none -dir db/migrations -table steppilot.goose_db_version status
 ```
 
-Clear the temporary administrative environment and remove its
-password file:
+Clear the temporary administrative environment:
 
 ```cmd
 set "GOOSE_DRIVER="
 set "GOOSE_DBSTRING="
 set "PGPASSFILE="
-del .local\migration.pgpass
 ```
+
+Remove the temporary migration password file after use.
 
 Database migrations are an offline administrative operation.
 The application does not automatically apply migrations during startup.
@@ -294,14 +328,9 @@ data dictionary, relationships and database constraints.
 
 ### 5. Configure the backend
 
-Create `.local/runtime.pgpass` using a local editor:
-
-```text
-127.0.0.1:5433:steppilot:steppilot_app:YOUR_APPLICATION_PASSWORD
-```
-
-Use the independent password assigned to `steppilot_app`, not the
-administrator password.
+Create a separate runtime password file in `.local` in the same format.
+Use `127.0.0.1`, port `5433`, database `steppilot`, role `steppilot_app`
+and the independent password assigned to that role.
 
 Restrict file access to your Windows account.
 
@@ -310,7 +339,8 @@ From the repository root, configure the current CMD session:
 ```cmd
 set "PGPASSWORD="
 set "PGSERVICE="
-set "PGPASSFILE=%CD%\.local\runtime.pgpass"
+set "PGPASSFILE="
+set /p "PGPASSFILE=Runtime password file path: "
 
 set "APP_ENV=local"
 set "HTTP_ADDR=127.0.0.1:8080"
@@ -390,6 +420,14 @@ The execution engine is independent of HTTP handlers and PostgreSQL.
 A workflow definition describes what should execute, in which order,
 and how data moves between steps.
 
+Schema version 1 supports 1–8 published steps and 1–16 declared string
+inputs. Each mapping reads a whole value from a declared input such as
+`input.email` or an earlier step's output such as `steps.pay.receipt_id`.
+The `demo` action selects a registered operation. The `select` action
+must omit `operation` and returns the resolved fields under their mapped
+names. Phase 1 excludes scripts, expressions, branching, DAGs and
+external network destinations.
+
 The engine does not contain customer onboarding or support-ticket
 business logic. Individual actions implement that behaviour.
 
@@ -424,6 +462,11 @@ has committed successfully.
 
 Definition: [onboarding.json](examples/onboarding.json)
 
+The request bodies [normal.json](examples/normal.json) and
+[fail-provision.json](examples/fail-provision.json) illustrate
+`POST /api/v1/demo/runs`. The server supplies the pinned version
+and synthetic input.
+
 The workflow contains four simulated operations:
 
 1. Verify email.
@@ -444,6 +487,11 @@ provisioning takes place.
 #### Support ticket
 
 Definition: [support-ticket.json](examples/support-ticket.json)
+
+Use the definition as the `draft` property when authoring this workflow.
+In [ticket-run.json](examples/ticket-run.json), replace the placeholder
+with the published version's `id`. The resulting body targets
+`POST /api/v1/workflows/{workflow_id}/runs` for that workflow.
 
 This workflow uses the configurable select action to transform
 workflow inputs and previous step outputs into a ticket preview.
@@ -483,10 +531,9 @@ These tests do not require a running PostgreSQL instance or HTTP server.
 - Workflows execute one ordered path at a time.
 - Actions are restricted to registered implementations.
 - All demonstration operations are simulated.
-- Workflow execution and management HTTP APIs are not yet exposed.
-- Authentication and complete session protection are not yet implemented.
+- Credential authentication and browser session protection are planned for M6.
 - Previously unfinished executions become interrupted on startup.
-- No automatic retries, resumption, branching or durable crash recovery.
+- Retries, idempotency and automatic recovery are planned for Phase 2.
 - No exactly-once external side-effect guarantee.
 - No production deployment or measured performance claims.
 
@@ -606,11 +653,8 @@ instead of `steppilot`.
 Use a private temporary administrator password file and remove it
 after migration. Do not pass passwords in command arguments.
 
-Create `.local/test-runtime.pgpass` with the following format:
-
-```text
-127.0.0.1:5433:steppilot_test:steppilot_app:YOUR_APPLICATION_PASSWORD
-```
+Create a separate test password file using the runtime format above
+with database `steppilot_test` and role `steppilot_app`.
 
 Restrict access to this file.
 
@@ -619,7 +663,8 @@ Configure the test environment from the repository root:
 ```cmd
 set "PGPASSWORD="
 set "PGSERVICE="
-set "PGPASSFILE=%CD%\.local\test-runtime.pgpass"
+set "PGPASSFILE="
+set /p "PGPASSFILE=Test runtime password file path: "
 set "TEST_DATABASE_URL=postgres://steppilot_app@127.0.0.1:5433/steppilot_test?sslmode=disable"
 ```
 
@@ -659,6 +704,26 @@ Reset the fixture again before executing:
 go test -tags=integration -count=1 -v -run "^TestRuntimeLifecycle$" ./cmd/steppilot
 ```
 
+Reset `steppilot_test` with the fixture above before each HTTP scenario.
+Run these commands independently from `backend`.
+
+```cmd
+go test -tags=integration -count=1 -v -run "^TestExecutionAPI$" ./internal/httpapi
+```
+
+Reset the fixture again before running the authoring scenario.
+
+```cmd
+go test -tags=integration -count=1 -v -run "^TestAuthoringAPI$" ./internal/httpapi
+```
+
+Both tests expect an empty run history. `TestExecutionAPI` exercises
+request validation, admission, actor isolation, pagination and recorded
+success and failure. `TestAuthoringAPI` exercises stale edits, strict
+validation, concurrent publication, version pagination and demo pinning.
+It runs the support-ticket workflow and two onboarding versions through
+the same worker.
+
 The tests verify:
 
 - Admission validation and actor restrictions.
@@ -690,7 +755,8 @@ will be introduced in M7.
 - [x] M2 — PostgreSQL schema, migrations and restricted connectivity
 - [x] M3 — Generic sequential workflow engine
 - [x] M4 — Persisted executions and background worker
-- [ ] M5 — Workflow authoring and execution APIs
+- [x] M5 — Execution APIs (M5.1), authoring and publication (M5.2),
+  OpenAPI contract and documentation (M5.3)
 - [ ] M6 — Authentication, isolation and sandbox limits
 - [ ] M7 — Integration tests, CI and hosted database verification
 

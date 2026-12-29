@@ -5,6 +5,7 @@ import (
 	"maps"
 	"regexp"
 	"slices"
+	"strings"
 )
 
 const (
@@ -257,4 +258,34 @@ func hasExactFields(
 	}
 
 	return true
+}
+
+func (r *Registry) Catalog() []Descriptor {
+	result := make([]Descriptor, 0, len(r.entries))
+
+	for key := range r.entries {
+		descriptor, _ := r.Lookup(
+			key.name,
+			key.operation,
+		)
+
+		result = append(result, descriptor)
+	}
+
+	slices.SortFunc(
+		result,
+		func(a, b Descriptor) int {
+			if comparison := strings.Compare(
+				a.Name, b.Name,
+			); comparison != 0 {
+				return comparison
+			}
+
+			return strings.Compare(
+				a.Operation, b.Operation,
+			)
+		},
+	)
+
+	return result
 }

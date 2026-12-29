@@ -41,7 +41,7 @@ func (s *Store) AdmitPrivate(
 	versionID string,
 	input map[string]string,
 ) (Receipt, error) {
-	if !actor.valid() {
+	if !actor.Valid() {
 		return Receipt{}, ErrInvalidActor
 	}
 
@@ -72,7 +72,7 @@ func (s *Store) admit(
 	input map[string]string,
 	scenario string,
 ) (Receipt, error) {
-	if !actor.valid() {
+	if !actor.Valid() {
 		return Receipt{}, ErrInvalidActor
 	}
 
