@@ -1,32 +1,59 @@
 openapi: 3.0.3
 info:
   title: StepPilot HTTP API
-  version: '1.0.0-m5.3'
+  version: '1.0.0-m6'
   description: |
-    **Current runtime (M5).** Only the two health checks are public and implemented.
-    The 14 protected operations implement business logic and actor-aware authorization.
-    Integration tests supply trusted actors directly. The running server installs no
-    credential resolver, so every matching protected operation returns 401 before
-    validating IDs, queries or bodies. Its success and business error responses
-    describe behavior behind that boundary. Unregistered paths under /api/v1/,
-    including the four planned session routes, return 404. Unsupported methods on
-    registered paths return 405 with Allow. GET registrations also accept HEAD.
+    **Current runtime (M6).** All 20 documented operations are implemented.
+    The two health checks and two session creation operations do not require
+    existing credentials. Session creation requires an exact trusted Origin.
+    Unsupported methods on registered paths return 405 with Allow.
+    GET registrations also accept HEAD with the same checks and no response body.
 
-    **Planned authentication (M6).** Security requirements below describe future
-    alternatives. Use exactly one credential. Mixed credentials will be rejected.
-    The server determines project, role and visitor session. An owner cookie or
-    owner API key in Authorization: Bearer grants access only to owner runs.
-    A visitor cookie grants access only to that visitor session's runs. Session
-    creation requires a trusted Origin. Cookie-authenticated POST, PUT and DELETE
-    requests require both a trusted Origin and X-CSRF-Token. Bearer requests
-    need neither browser header and cannot manage browser sessions.
+    **Authentication.** On protected routes, send one steppilot_session cookie
+    or an owner API key as Authorization: Bearer. Mixed credentials and
+    repeated Authorization headers or session cookies return 400. Missing,
+    malformed, unknown, expired or revoked credentials return 401 when the
+    operation requires authentication. A storage failure during credential
+    verification denies access with 503. The server derives the
+    project, role and visitor session from the credential. Both roles can
+    read and run the pinned demo. Owner credentials grant access to workflow
+    authoring, private runs and owner history. Each visitor sees only its
+    own session's runs. An inaccessible run ID returns 404.
 
-    **Wire format.** Send a single UTF-8 JSON object with Content-Type application/json
-    (optional charset UTF-8). Unknown request fields are rejected. Body limits
-    include the entire encoded request. Timestamps are UTC RFC 3339. Responses
-    under /api/v1/ carry a server-generated X-Request-ID and Cache-Control: no-store.
-    JSON errors repeat that UUID in request_id. If request ID generation itself
-    fails, the middleware returns plain text 503 before setting either header.
+    Cookie-authenticated POST, PUT and DELETE requests, other than session
+    creation, require exactly one Origin matching PUBLIC_ORIGIN and exactly
+    one X-CSRF-Token matching the session. Session creation checks Origin and
+    is exempt from CSRF checks. Session routes reject Bearer credentials
+    with 401 unless mixed or repeated credentials take precedence with 400.
+    On routes that accept Bearer credentials, Origin and CSRF are optional.
+    Revocation of a browser session or API key leaves accepted runs in progress
+    or in the queue.
+
+    **Sandbox limits.** Owner sessions expire after 8 hours and visitor
+    sessions after 24 hours. The process allows five owner login attempts and
+    30 visitor session requests per rolling minute through separate, global
+    limits, with at most one password verification in progress. These limits
+    are shared by all callers of the process and reset on restart. PostgreSQL
+    enforces admission transactionally, allowing three accepted starts per
+    visitor session per rolling minute, including starts that already ended.
+    Global capacity is ten queued runs, excluding the active run. Each action
+    has a five-second deadline within the 30-second run deadline from claim.
+
+    Expired sessions lose access immediately. The worker starts cleanup when
+    first eligible and checks again between runs or while idle, with about
+    60 seconds between passes. A pass deletes up to 50 terminal runs from
+    expired visitor sessions, with PostgreSQL cascading deletion to steps,
+    attempts and events. It then deletes up to 50 expired sessions with no
+    run references. Owner history and queued or running work are preserved.
+    Deletion is asynchronous and its timing depends on worker availability
+    and the backlog of eligible records.
+
+    **Wire format.** For operations with a request body, send a single UTF-8
+    JSON object with Content-Type application/json (optional charset UTF-8).
+    Unknown request fields are rejected. Body limits include the entire
+    encoded request. Timestamps are UTC RFC 3339. API responses under /api/v1/
+    carry a server-generated X-Request-ID and Cache-Control: no-store.
+    JSON errors repeat that UUID in request_id.
 
     **Pagination.** Use the opaque next_cursor as cursor with the same filters.
     A null next_cursor ends the list. Empty pages contain items: []. All three
@@ -44,17 +71,17 @@ tags:
   - name: Health
     description: Public process and execution readiness checks.
   - name: Sessions
-    description: Planned for M6. The session request and response contracts describe intended Phase 1 behavior. No session handlers exist in M5, and requests to these paths currently return 404.
+    description: Owner and visitor browser session creation, inspection and revocation.
   - name: Demo
-    description: Pinned demonstration for owners and visitors. M5 returns 401 externally.
+    description: Pinned demonstration for owners and visitors.
   - name: Actions
-    description: Owner-only action catalog. M5 returns 401 externally.
+    description: Owner-only action catalog.
   - name: Workflows
-    description: Owner-only draft management. M5 returns 401 externally.
+    description: Owner-only draft management.
   - name: Versions
-    description: Owner-only publication and immutable snapshots. M5 returns 401 externally.
+    description: Owner-only publication and immutable snapshots.
   - name: Runs
-    description: Actor-scoped history and owner-only private execution. M5 returns 401 externally.
+    description: Actor-scoped history and owner-only private execution.
 paths:
   /livez:
     get:
@@ -99,16 +126,17 @@ paths:
     post:
       tags: [Sessions]
       operationId: createOwnerSession
-      x-implementation-status: planned
-      summary: Create an owner browser session (M6)
+      x-implementation-status: implemented
+      summary: Create an owner browser session
       description: |
-        Planned for M6. Verify the owner's credentials and issue a browser
-        session cookie. Only a trusted Origin is accepted. Invalid
-        credentials receive a generic authentication failure. Login
-        attempts are throttled separately from visitor session creation.
-
-        The raw session credential is never returned in the JSON body.
-        This route currently returns 404 in M5.
+        Verify the owner's login and password and issue a session cookie.
+        Requires an exact trusted Origin and a JSON request. A single existing
+        browser session cookie is ignored. A CSRF token is unnecessary.
+        The session expires after eight hours.
+        Exceeding five attempts per rolling minute or trying to verify a password
+        while another verification is in progress returns 429 login_limit.
+        The raw session credential is never returned in JSON.
+        The request body is limited to 2048 bytes.
       security: []
       parameters:
         - $ref: '#/components/parameters/TrustedOrigin'
@@ -122,36 +150,37 @@ paths:
         '201':
           $ref: '#/components/responses/SessionCreated'
         '400':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/BadRequest'
         '401':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/PlannedSessionFailure'
-        '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/AllowPost'
         '413':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/TooLarge'
         '415':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/UnsupportedMedia'
         '429':
           $ref: '#/components/responses/SessionThrottled'
         '503':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/Unavailable'
 
   /api/v1/sessions/visitor:
     post:
       tags: [Sessions]
       operationId: createVisitorSession
-      x-implementation-status: planned
-      summary: Create a visitor browser session (M6)
+      x-implementation-status: implemented
+      summary: Create an isolated visitor browser session
       description: |
-        Planned for M6. Create an isolated visitor session without
-        requiring signup. Only a trusted Origin is accepted.
-        Visitor access expires 24 hours after session issuance.
-        Session issuance is throttled independently of owner login.
-
-        The raw session credential is never returned in the JSON body.
-        This route currently returns 404 in M5.
+        Create a visitor session without signup.
+        Requires an exact trusted Origin and an empty JSON object.
+        A single existing browser session cookie is ignored. A CSRF token is unnecessary.
+        The session expires after 24 hours.
+        Issuance beyond 30 requests per rolling minute returns 429 session_limit,
+        independently of the owner login limit.
+        The request body is limited to 1024 bytes.
+        The raw session credential is never returned in JSON.
       security: []
       parameters:
         - $ref: '#/components/parameters/TrustedOrigin'
@@ -166,36 +195,32 @@ paths:
         '201':
           $ref: '#/components/responses/SessionCreated'
         '400':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/BadRequest'
+        '401':
+          $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/PlannedSessionFailure'
-        '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/AllowPost'
         '413':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/TooLarge'
         '415':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/UnsupportedMedia'
         '429':
           $ref: '#/components/responses/SessionThrottled'
         '503':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/Unavailable'
 
   /api/v1/session:
     get:
       tags: [Sessions]
       operationId: getSession
-      x-implementation-status: planned
-      summary: Inspect the current browser session (M6)
+      x-implementation-status: implemented
+      summary: Inspect the current browser session
       description: |
-        Planned for M6. Require a valid, unexpired and unrevoked
-        owner or visitor session cookie.
-
-        Return the session kind, expiry time and session-bound CSRF
-        token. This allows a browser client to restore its session
-        state after a page refresh.
-
-        API keys cannot inspect browser sessions.
-        This route currently returns 404 in M5.
+        Require a valid, unexpired and unrevoked browser session.
+        Return its kind, expiry time and session-bound CSRF token.
+        The cookie remains the sole transport for the raw session credential.
       security:
         - OwnerSession: []
         - VisitorSession: []
@@ -212,27 +237,24 @@ paths:
               schema:
                 $ref: '#/components/schemas/Session'
         '400':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/BadRequest'
         '401':
-          $ref: '#/components/responses/PlannedSessionFailure'
-        '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/Unauthorized'
+        '405':
+          $ref: '#/components/responses/AllowSession'
         '503':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/Unavailable'
 
     delete:
       tags: [Sessions]
       operationId: deleteSession
-      x-implementation-status: planned
-      summary: Revoke the current browser session (M6)
+      x-implementation-status: implemented
+      summary: Revoke the current browser session
       description: |
-        Planned for M6. Revoke the authenticated browser session
-        in persistent storage and expire its browser cookie.
-
-        Requires both a trusted Origin and the session-bound CSRF token.
+        Revoke the browser session in PostgreSQL and expire its cookie.
+        Requires the trusted Origin and session-bound CSRF token.
         API keys cannot revoke browser sessions.
-
-        This route currently returns 404 in M5.
+        Revocation does not cancel already accepted executions.
       security:
         - OwnerSession: []
         - VisitorSession: []
@@ -248,19 +270,22 @@ paths:
             Cache-Control:
               $ref: '#/components/headers/NoStore'
             Set-Cookie:
-              description: Expires the current browser session cookie.
+              description: |
+                Clears the host-only steppilot_session cookie with Max-Age=0
+                and a past Expires value. Uses HttpOnly, SameSite=Strict and
+                Path=/, with Secure enabled in hosted mode.
               schema:
                 type: string
         '400':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/BadRequest'
         '401':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/Unauthorized'
         '403':
-          $ref: '#/components/responses/PlannedSessionFailure'
-        '404':
-          $ref: '#/components/responses/NotFound'
+          $ref: '#/components/responses/Forbidden'
+        '405':
+          $ref: '#/components/responses/AllowSession'
         '503':
-          $ref: '#/components/responses/PlannedSessionFailure'
+          $ref: '#/components/responses/Unavailable'
 
   /api/v1/demo:
     get:
@@ -269,7 +294,7 @@ paths:
       x-implementation-status: implemented
       summary: Read the pinned demonstration
       description: |
-        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Available to owners and visitors.
         Returns the pinned definition, fixed input and two available scenarios.
         Publishing another version leaves this pin in place.
       security:
@@ -288,6 +313,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/Demo'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '405':
@@ -302,7 +329,7 @@ paths:
       x-implementation-status: implemented
       summary: Queue a pinned demonstration run
       description: |
-        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Available to owners and visitors.
         Choose a scenario only. The server supplies the version and input.
         On the sample onboarding workflow, fail_provision fails the third step
         and leaves the welcome step not_run.
@@ -322,6 +349,8 @@ paths:
           $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
+        '403':
+          $ref: '#/components/responses/Forbidden'
         '404':
           $ref: '#/components/responses/NotFound'
         '405':
@@ -344,7 +373,7 @@ paths:
       x-implementation-status: implemented
       summary: List visible runs
       description: |
-        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Available to owners and visitors.
         Ordered by accepted_at DESC, id DESC. Owners see only owner runs.
         Visitors see only runs from their own session. Both filters may be combined.
       security:
@@ -386,7 +415,7 @@ paths:
       x-implementation-status: implemented
       summary: Inspect a run and its execution history
       description: |
-        Owner or visitor. The M5 runtime returns 401 until M6 authentication is installed.
+        Available to owners and visitors.
         Returns a consistent snapshot of the original published definition, steps,
         attempts and events. The first failing step prevents later steps from running.
         A failed run is a successful HTTP 200 read. Runs outside the actor's scope
@@ -425,7 +454,7 @@ paths:
       x-implementation-status: implemented
       summary: List registered actions
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Sorted by name, then operation. The four simulated operations have fixed
         contracts. The select action has dynamic fields and returns empty descriptor
         arrays. This catalog is unpaginated.
@@ -444,6 +473,8 @@ paths:
             application/json:
               schema:
                 $ref: '#/components/schemas/ActionCatalog'
+        '400':
+          $ref: '#/components/responses/BadRequest'
         '401':
           $ref: '#/components/responses/Unauthorized'
         '403':
@@ -451,7 +482,7 @@ paths:
         '405':
           $ref: '#/components/responses/AllowGet'
         '503':
-          $ref: '#/components/responses/RequestIDFailure'
+          $ref: '#/components/responses/Unavailable'
 
   /api/v1/workflows:
     get:
@@ -460,7 +491,7 @@ paths:
       x-implementation-status: implemented
       summary: List workflow drafts
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Ordered by created_at DESC, id DESC. Names come from the current drafts.
       security:
         - OwnerSession: []
@@ -496,7 +527,7 @@ paths:
       x-implementation-status: implemented
       summary: Create a workflow with an editable draft
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         A project-unique slug and a structurally valid draft create revision 1.
         An incomplete draft is allowed. A duplicate slug returns 409.
       security:
@@ -549,7 +580,7 @@ paths:
       x-implementation-status: implemented
       summary: Read a workflow and its current draft
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Use draft_revision as expected_revision when editing, validating or publishing.
       security:
         - OwnerSession: []
@@ -588,7 +619,7 @@ paths:
       x-implementation-status: implemented
       summary: Replace the entire draft
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Supply the current expected_revision. A successful edit increments draft_revision
         by one. A stale write returns 409. Published versions stay immutable.
       security:
@@ -641,7 +672,7 @@ paths:
       x-implementation-status: implemented
       summary: Check a stored revision for publication
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Strict validation reads the stored draft without modifying it. HTTP 200 with
         valid=false and issues means the check found problems. A stale revision
         returns 409.
@@ -695,7 +726,7 @@ paths:
       x-implementation-status: implemented
       summary: List published versions
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Ordered by published_at DESC, id DESC. An accessible workflow without
         versions returns an empty page. A missing workflow returns 404.
       security:
@@ -734,7 +765,7 @@ paths:
       x-implementation-status: implemented
       summary: Publish an immutable workflow version
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Locks and strictly validates the expected draft revision. The first version
         is 1. Each publication increments version_no independently of draft_revision.
         A stale revision or repeat publication of one source revision returns 409.
@@ -792,7 +823,7 @@ paths:
       x-implementation-status: implemented
       summary: Read an immutable workflow version
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Both identifiers must match a published version in the owner's project.
       security:
         - OwnerSession: []
@@ -831,7 +862,7 @@ paths:
       x-implementation-status: implemented
       summary: Queue a specific published version
       description: |
-        Owner only. The M5 runtime returns 401 until M6 authentication is installed.
+        Owner only.
         Supply the exact version_id for this workflow and all declared inputs.
         The private scenario is always normal. A version belonging to a different
         workflow returns 404. The sample ticket produces a title and severity.
@@ -873,40 +904,40 @@ components:
       type: apiKey
       in: cookie
       name: steppilot_session
-      description: Planned M6 owner session. Cookie name is provisional.
+      description: Browser session with the owner role resolved by the server.
     VisitorSession:
       type: apiKey
       in: cookie
       name: steppilot_session
-      description: Planned M6 visitor session. Same provisional cookie name, server-resolved role.
+      description: Browser session with the visitor role and session identity resolved by the server.
     OwnerKey:
       type: http
       scheme: bearer
       bearerFormat: Owner API key
-      description: Planned M6 owner API key. Cannot create, inspect or revoke browser sessions.
+      description: Revocable owner API key carried in Authorization. Browser session routes reject this credential.
 
   parameters:
     TrustedOrigin:
       in: header
       name: Origin
       required: true
-      description: M6 requires a trusted browser origin.
+      description: Send exactly one Origin header whose value matches PUBLIC_ORIGIN.
       schema: {type: string}
     RequiredCSRF:
       in: header
       name: X-CSRF-Token
       required: true
-      description: M6 requires the session CSRF token to revoke a browser session.
+      description: Send exactly one X-CSRF-Token header with the current session's csrf_token.
       schema: {type: string}
     CookieOrigin:
       in: header
       name: Origin
-      description: M6 requires a trusted origin for cookie authentication only.
+      description: For cookie authentication, send exactly one Origin header matching PUBLIC_ORIGIN. Optional for Bearer credentials.
       schema: {type: string}
     CookieCSRF:
       in: header
       name: X-CSRF-Token
-      description: M6 requires the session CSRF token for cookie authentication only.
+      description: For cookie authentication, send exactly one X-CSRF-Token header with the session's csrf_token. Optional for Bearer credentials.
       schema: {type: string}
     RunID:
       name: run_id
@@ -1042,8 +1073,22 @@ components:
             input: {topic: Cannot sign in, severity: high}
 
   responses:
+    AllowSession:
+      description: method_not_allowed. Unsupported method on the browser session endpoint.
+      headers:
+        X-Request-ID:
+          $ref: '#/components/headers/RequestID'
+        Cache-Control:
+          $ref: '#/components/headers/NoStore'
+        Allow:
+          schema: {type: string, enum: ['DELETE, GET, HEAD']}
+      content:
+        application/json:
+          schema:
+            $ref: '#/components/schemas/ErrorResponse'
+
     SessionCreated:
-      description: Planned M6 successful browser session creation.
+      description: Browser session created successfully.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1051,10 +1096,11 @@ components:
           $ref: '#/components/headers/NoStore'
         Set-Cookie:
           description: |
-            Issues an opaque host-only session cookie with HttpOnly,
-            SameSite protection and Path=/.
-            Secure is required on hosted HTTPS deployments.
-            The provisional cookie name is steppilot_session.
+            Issues the opaque host-only steppilot_session cookie,
+            with HttpOnly, SameSite=Strict and Path=/. Expires matches
+            the session expiry, and Max-Age is 28800 seconds for owners
+            or 86400 seconds for visitors. Secure is enabled in hosted
+            mode, which requires an HTTPS PUBLIC_ORIGIN.
           schema:
             type: string
       content:
@@ -1062,39 +1108,23 @@ components:
           schema:
             $ref: '#/components/schemas/Session'
 
-    PlannedSessionFailure:
-      description: |
-        Planned M6 session request failure. Depending on the HTTP
-        status, this may indicate a malformed request, invalid
-        credentials, an expired or revoked session, forbidden browser
-        origin or CSRF token, request body limit, unsupported media
-        type or unavailable service.
-      headers:
-        X-Request-ID:
-          $ref: '#/components/headers/RequestID'
-        Cache-Control:
-          $ref: '#/components/headers/NoStore'
-      content:
-        application/json:
-          schema:
-            $ref: '#/components/schemas/PlannedSessionError'
-
     SessionThrottled:
-      description: Planned M6 session issuance or login rate limit.
+      description: login_limit for the owner login window or busy verification slot, or session_limit for the visitor issuance window.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
         Cache-Control:
           $ref: '#/components/headers/NoStore'
         Retry-After:
-          description: Recommended wait before another attempt, in seconds.
+          description: Suggested wait in seconds based on the rolling window, or 1 second when the verification slot is busy.
           schema:
             type: integer
             minimum: 1
       content:
         application/json:
           schema:
-            $ref: '#/components/schemas/PlannedSessionError'
+            $ref: '#/components/schemas/ErrorResponse'
+
     Healthy:
       description: The probe succeeded.
       content:
@@ -1105,6 +1135,7 @@ components:
             properties:
               status: {type: string, enum: [ok]}
           example: {status: ok}
+
     HealthMethodNotAllowed:
       description: Unsupported probe method. Go returns plain text.
       headers:
@@ -1114,6 +1145,7 @@ components:
         text/plain:
           schema: {type: string}
           example: "Method Not Allowed\n"
+
     Accepted:
       description: Admission committed. The receipt records the queued state at acceptance. Follow Location for progress.
       headers:
@@ -1134,8 +1166,9 @@ components:
             version_id: 00000000-0000-4000-8000-000000000011
             status: queued
             accepted_at: '2026-12-28T10:32:00Z'
+
     BadRequest:
-      description: invalid_request. Malformed JSON, wrong field types, unknown properties, missing required data, invalid UUID or invalid query.
+      description: invalid_request. Malformed request data, invalid identifiers, invalid query parameters or mixed or repeated credentials.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1145,8 +1178,9 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     Unauthorized:
-      description: unauthorized. Missing or invalid actor. All protected calls to the current runtime return this response.
+      description: unauthorized. Missing, invalid, expired or revoked credentials, invalid login, or a credential type not accepted by the operation.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1162,8 +1196,9 @@ components:
               message: Authentication is required.
               issues: []
             request_id: 00000000-0000-4000-8000-000000000020
+
     Forbidden:
-      description: forbidden. A visitor attempted an owner-only operation.
+      description: forbidden. Insufficient actor permissions, untrusted browser Origin or invalid CSRF protection.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1173,8 +1208,9 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     NotFound:
-      description: not_found. The resource is missing or inaccessible, or the path is unregistered in M5.
+      description: not_found. The requested resource is missing or inaccessible, or the API path is unregistered.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1184,6 +1220,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     AllowGet:
       description: method_not_allowed. Unsupported method on this path.
       headers:
@@ -1197,6 +1234,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     AllowPost:
       description: method_not_allowed. Unsupported method on this path.
       headers:
@@ -1210,6 +1248,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     AllowGetPost:
       description: method_not_allowed. Unsupported method on this path.
       headers:
@@ -1223,6 +1262,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     AllowPut:
       description: method_not_allowed. Unsupported method on this path.
       headers:
@@ -1236,6 +1276,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     Conflict:
       description: conflict. Duplicate workflow slug, stale expected_revision or already published source revision.
       headers:
@@ -1247,6 +1288,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     TooLarge:
       description: request_too_large. The HTTP request body exceeded the limit for this operation.
       headers:
@@ -1258,6 +1300,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     UnsupportedMedia:
       description: unsupported_media_type. Missing or invalid JSON media type or unsupported charset.
       headers:
@@ -1269,6 +1312,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     InvalidCreation:
       description: invalid_slug or invalid_definition. The slug or draft violates structural constraints.
       headers:
@@ -1280,6 +1324,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     InvalidEdit:
       description: invalid_revision or invalid_definition. Expected revision must be positive and the replacement structurally valid.
       headers:
@@ -1291,6 +1336,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     InvalidRevision:
       description: invalid_revision. The expected revision must be positive.
       headers:
@@ -1302,6 +1348,7 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     InvalidPublication:
       description: invalid_revision for a nonpositive revision or invalid_definition with strict validation issues.
       headers:
@@ -1322,6 +1369,7 @@ components:
                   code: unavailable_step
                   message: The referenced step must exist strictly before this step.
             request_id: 00000000-0000-4000-8000-000000000021
+
     InvalidInput:
       description: invalid_input. Unsupported demo scenario or execution input that violates limits or differs from the version's declared fields.
       headers:
@@ -1333,8 +1381,9 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     DemoLimit:
-      description: queue_full at 10 queued runs or visitor_limit at three starts in the preceding minute for this visitor session.
+      description: queue_full at 10 queued runs or visitor_limit at three accepted starts in the preceding minute for this visitor session, regardless of run status.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1347,8 +1396,9 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     QueueFull:
-      description: queue_full. The queue already contains 10 runs.
+      description: queue_full. The queue already contains 10 runs, excluding active execution.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1361,8 +1411,9 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
+
     Unavailable:
-      description: unavailable. Storage, required runtime state or execution readiness is unavailable. Only request ID failure returns plain text without API headers.
+      description: unavailable. Storage, required runtime state or execution readiness is unavailable.
       headers:
         X-Request-ID:
           $ref: '#/components/headers/RequestID'
@@ -1372,21 +1423,12 @@ components:
         application/json:
           schema:
             $ref: '#/components/schemas/ErrorResponse'
-        text/plain:
-          schema: {type: string}
-          example: "request unavailable\n"
-    RequestIDFailure:
-      description: Request ID generation failed before API headers were set.
-      content:
-        text/plain:
-          schema: {type: string}
-          example: "request unavailable\n"
 
   schemas:
     OwnerSessionRequest:
       type: object
       additionalProperties: false
-      description: Planned M6 owner login request.
+      description: Owner login credentials configured during offline initialization.
       required: [login, password]
       properties:
         login:
@@ -1404,15 +1446,15 @@ components:
       type: object
       additionalProperties: false
       maxProperties: 0
-      description: Planned M6 visitor session creation request.
+      description: Empty JSON object for visitor session creation.
       example: {}
 
     Session:
       type: object
       additionalProperties: false
       description: |
-        Planned M6 browser session metadata. Does not contain the raw
-        session credential, which is transported using an HttpOnly cookie.
+        Browser session metadata and the session-bound CSRF token.
+        The raw session credential travels in the HttpOnly cookie.
       required: [kind, expires_at, csrf_token]
       properties:
         kind:
@@ -1424,26 +1466,6 @@ components:
           type: string
           description: Session-bound token required for browser mutations.
 
-    PlannedSessionError:
-      type: object
-      description: |
-        Planned M6 session error envelope. Uses the shared API error
-        structure. Exact authentication-specific error codes will be
-        finalized with the M6 implementation.
-      required: [error, request_id]
-      properties:
-        error:
-          type: object
-          required: [code, message, issues]
-          properties:
-            code:
-              type: string
-            message:
-              type: string
-            issues:
-              $ref: '#/components/schemas/Issues'
-        request_id:
-          $ref: '#/components/schemas/UUID'
     UUID:
       type: string
       format: uuid
@@ -1817,6 +1839,8 @@ components:
                 - queue_full
                 - visitor_limit
                 - unavailable
+                - login_limit
+                - session_limit
             message: {type: string}
             issues:
               $ref: '#/components/schemas/Issues'

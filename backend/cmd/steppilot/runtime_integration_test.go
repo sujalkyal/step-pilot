@@ -283,6 +283,8 @@ func TestRuntimeLifecycle(t *testing.T) {
 			runtimeCtx,
 			listener,
 			pool,
+			"http://"+listener.Addr().String(),
+			false,
 		)
 	}()
 
@@ -493,6 +495,23 @@ func TestRuntimeLifecycle(t *testing.T) {
 	}
 
 	t.Log("background worker executed both new workflows")
+
+	// The worker performs its first cleanup before claiming
+	// new executions. The base fixture's expired, unreferenced
+	// session must therefore have been removed.
+	var expiredSessionCount int
+
+	err = pool.QueryRow(ctx, `
+		SELECT count(*)
+		FROM steppilot.sessions
+		WHERE id = '00000000-0000-4000-8000-000000000005'
+	`).Scan(&expiredSessionCount)
+
+	if err != nil || expiredSessionCount != 0 {
+		t.Fatal("worker did not clean expired session")
+	}
+
+	t.Log("automatic worker retention cleanup verified")
 
 	waitHealth(
 		"/readyz",

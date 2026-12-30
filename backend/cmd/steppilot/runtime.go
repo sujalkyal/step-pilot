@@ -11,6 +11,7 @@ import (
 
 	"github.com/jackc/pgx/v5/pgxpool"
 	"github.com/sujalkyal/step-pilot/backend/internal/action"
+	"github.com/sujalkyal/step-pilot/backend/internal/auth"
 	"github.com/sujalkyal/step-pilot/backend/internal/engine"
 	"github.com/sujalkyal/step-pilot/backend/internal/httpapi"
 	"github.com/sujalkyal/step-pilot/backend/internal/run"
@@ -24,6 +25,8 @@ func serveRuntime(
 	ctx context.Context,
 	listener net.Listener,
 	pool *pgxpool.Pool,
+	publicOrigin string,
+	secureCookies bool,
 ) error {
 	registry := action.NewRegistry()
 	store := run.New(pool, registry)
@@ -118,12 +121,14 @@ func serveRuntime(
 
 	handler.Handle(
 		"/api/v1/",
-		httpapi.New(
+		httpapi.NewAuthenticated(
 			store,
 			workflowStore,
 			registry,
 			checkReady,
-			nil,
+			auth.NewStore(pool),
+			publicOrigin,
+			secureCookies,
 		),
 	)
 

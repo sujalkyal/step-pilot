@@ -12,16 +12,17 @@ persistence, retries, idempotency, and failure recovery.
 The orchestration engine is being implemented from scratch rather than
 wrapping an existing workflow orchestration framework.
 
-> **Development status:** Phase 1 — M5 workflow authoring and execution APIs.
+> **Development status**
 >
-> StepPilot stores editable drafts, validates and publishes immutable
-> versions, and runs sequential workflows through a PostgreSQL-backed
-> FIFO queue and background worker.
+> M6 is complete and locally verified. The local backend supports authenticated
+> use and implements all 20 operations in the [OpenAPI 3.0.3 contract](api/openapi.yaml).
+> StepPilot is a self-hostable, Phase 1 sequential workflow sandbox. It stores
+> editable drafts, publishes immutable versions, and executes them through a
+> PostgreSQL-backed FIFO queue and a single background worker.
 >
-> **Authentication is pending M6.** The running server returns HTTP 401
-> for all 14 protected operations. The two health checks are public.
-> See the [OpenAPI 3.0.3 contract](api/openapi.yaml) for the implemented
-> routes and four planned session operations.
+> M7 CI and hosted database verification are pending, along with the frontend
+> and public application hosting. A production-grade distributed durable
+> workflow engine remains future work.
 
 ## Project goals
 
@@ -52,16 +53,18 @@ step-pilot/
 │   └── openapi.yaml         # HTTP contract and examples
 ├── backend/
 │   ├── cmd/
-│   │   └── steppilot/       # Application entry point
+│   │   └── steppilot/       # Server and offline administration commands
 │   ├── internal/
 │   │   ├── action/          # Action registry and implementations
-│   │   ├── config/          # Runtime configuration
+│   │   ├── admin/           # Offline initialization and API key management
+│   │   ├── auth/            # Passwords, credentials, sessions and CSRF
+│   │   ├── config/          # Runtime and offline administration configuration
 │   │   ├── engine/          # Sequential workflow execution
-│   │   ├── httpapi/         # HTTP handlers and actor checks
+│   │   ├── httpapi/         # HTTP handlers, authentication and actor checks
 │   │   ├── identity/        # Actor and ownership rules
 │   │   ├── page/            # Cursor pagination
 │   │   ├── postgres/        # Database connections and transactions
-│   │   ├── run/             # Admission, persistence and execution history
+│   │   ├── run/             # Admission, persistence, history and retention
 │   │   ├── worker/          # Background execution worker
 │   │   └── workflow/        # Drafts, validation and publication
 │   ├── go.mod
@@ -99,6 +102,12 @@ step-pilot/
 - Validated environment-based runtime configuration.
 - PostgreSQL connection pooling through pgxpool.
 - Database connectivity, identity and schema checks during startup.
+- Offline project and demo initialization, plus owner API key creation and revocation.
+- Owner passwords are hashed using bcrypt. Browser sessions and API keys use opaque,
+  cryptographically random credentials. PostgreSQL stores SHA-256 digests
+  of the credential bytes.
+- Isolated visitor and owner browser sessions, exact Origin and CSRF checks,
+  and process-local authentication throttling.
 - Automated HTTP handler and configuration validation tests.
 - Versioned workflow definition format using JSON.
 - Generic registry of supported actions and their input/output contracts.
@@ -114,10 +123,8 @@ step-pilot/
 - Automated tests for successful execution, failed execution,
   invalid definitions, invalid inputs, timeouts and recording failures.
 - Two unrelated workflow examples executed through the same engine.
-- Transactional workflow admission.
+- Transactional workflow admission with global queue capacity and per-visitor quotas.
 - PostgreSQL-backed FIFO execution queue.
-- Concurrency-safe queue admission limits.
-- Visitor execution rate limits at the admission layer.
 - Background workflow execution using a single worker.
 - Persistent logical step and attempt history.
 - Guarded execution state transitions.
@@ -127,30 +134,50 @@ step-pilot/
 - Startup reconciliation of unfinished queued and running executions.
 - Worker-aware readiness and graceful shutdown.
 - Fail-stop behaviour after detected storage failures.
-- PostgreSQL integration tests for execution persistence,
-  concurrent admission and simulated restart conditions.
+- Worker-integrated visitor-data retention with bounded cleanup batches.
+- PostgreSQL integration tests for authentication, actor isolation, retention,
+  authoring, execution and runtime lifecycle.
 
 ## HTTP API
 
-The [OpenAPI contract](api/openapi.yaml) covers 16 implemented operations
-and four planned M6 session operations. The Go integration tests supply
-trusted actors directly. The server has no credential resolver yet, so
-protected requests receive `401` before body validation. Client headers
-cannot establish identity. The planned session paths currently return `404`.
+The [OpenAPI contract](api/openapi.yaml) defines request bodies, response shapes,
+error codes and credential requirements for the running server.
 
 | Access | Operations |
 |---|---|
-| Public | Check liveness and readiness |
-| Owner or visitor | Read and run the pinned demo, list runs and inspect a run |
-| Owner only | Browse actions, manage drafts, validate, publish, read versions and start private runs |
+| Public health | `GET /livez` and `GET /readyz` |
+| Public session creation with trusted Origin | `POST /api/v1/sessions/owner` takes `login` and `password`. `POST /api/v1/sessions/visitor` takes `{}`. Both take JSON and issue a browser cookie. |
+| Browser session only | `GET /api/v1/session` restores the session kind, expiry and CSRF token. `DELETE /api/v1/session` revokes the stored session and expires the cookie. |
+| Owner or visitor | Read and run the pinned demo, list visible runs and inspect a visible run. |
+| Owner only | Browse actions, manage drafts, validate, publish, read versions and start private runs. |
 
-The HTTP handlers and stores enforce actor scope. Owners see only owner
-runs. Each visitor sees only runs from that visitor session. A request for
-another actor's run returns `404`. Run, workflow and version lists return
-`items` and `next_cursor`, newest first. The default page size is 20
-(range 1–50). A null cursor ends the list.
+Use the `steppilot_session` cookie for browser sessions or
+`Authorization: Bearer <owner-api-key>` on routes that accept owner API keys.
+The server derives the project, actor role and visitor identity from the verified
+credential. Send one credential per protected request. Mixing credentials or
+repeating the session cookie or Authorization header returns `400`. Missing,
+invalid, expired or revoked credentials on protected routes return `401`.
+Authentication storage failures return `503`.
+
+The session cookie is host-only with `HttpOnly`, `SameSite=Strict` and `Path=/`.
+Hosted mode adds `Secure` and requires an HTTPS `PUBLIC_ORIGIN`. Cookie-authenticated
+mutations require one `Origin` header exactly matching `PUBLIC_ORIGIN` and one
+`X-CSRF-Token` header carrying the session's `csrf_token`. Session creation requires
+the trusted Origin with no prior session or CSRF token. A bearer key cannot create,
+inspect or revoke browser sessions. Bearer authentication on eligible routes works
+without either browser header. The raw session credential travels in the cookie.
+
+Owner credentials see owner history, and each visitor sees only runs from its
+own session. A request for another actor's run returns `404`. Run, workflow and
+version lists return `items` and `next_cursor`, newest first. The default page size
+is 20 (range 1–50). A null cursor ends the list.
 
 ### Create → Edit → Validate → Publish → Execute → Inspect
+
+Use an owner API key or sign in through `POST /api/v1/sessions/owner` and send the
+issued cookie on each request. For cookie-authenticated writes, send the trusted
+Origin and the CSRF token from login or `GET /api/v1/session`. Use `application/json`
+for each request body. The [OpenAPI contract](api/openapi.yaml) includes request examples.
 
 1. **Create** a workflow with a unique slug and a schema-version-1 draft.
    An incomplete draft can have empty `input_fields` and `steps`. Creation
@@ -326,7 +353,63 @@ The application does not automatically apply migrations during startup.
 See [Database Schema Documentation](docs/schema.md) for the complete
 data dictionary, relationships and database constraints.
 
-### 5. Configure the backend
+### 5. Initialize the project offline
+
+From the repository root, create a temporary private administrator password file
+in `.local` using the migration format above. Use the `steppilot` database, the
+`postgres` administrator and the local loopback host and port. Restrict access to
+your Windows account. Enter the file's full path without surrounding quotes when
+prompted.
+
+```cmd
+set "PGPASSWORD="
+set "PGSERVICE="
+set "PGPASSFILE="
+set /p "PGPASSFILE=Temporary administrator password file path: "
+set "APP_ENV=local"
+set "ADMIN_DATABASE_URL=postgres://postgres@127.0.0.1:5433/steppilot?sslmode=disable"
+cd backend
+go run ./cmd/steppilot init
+```
+
+In the interactive terminal, enter the owner login, then enter and confirm the
+owner password at the hidden prompts. The login is trimmed and must contain 1–100
+characters without control characters. The password must be valid UTF-8, contain
+at least 15 characters, fit within 72 bytes and contain no NUL bytes. StepPilot
+stores its bcrypt hash. Keep passwords out of command arguments and committed
+configuration.
+
+Initialization validates the included onboarding definition and atomically creates
+the project, onboarding draft, first published version and demo pin. Running `init`
+again after successful initialization leaves the credentials and demo pin intact.
+
+To issue an owner API key, run this command from `backend` in the same administrator
+environment and enter a name when prompted.
+
+```cmd
+go run ./cmd/steppilot key create
+```
+
+Save the key ID for future revocation. The interactive terminal displays the secret
+once. Store it securely. PostgreSQL stores the credential's SHA-256 digest, so the
+secret cannot be retrieved again. To revoke it, substitute the displayed UUID for
+`KEY_ID`.
+
+```cmd
+go run ./cmd/steppilot key revoke KEY_ID
+```
+
+After offline administration, delete the temporary administrator password file and
+clear the administrator environment before configuring the runtime connection.
+
+```cmd
+set "ADMIN_DATABASE_URL="
+set "APP_ENV="
+set "PGPASSFILE="
+cd ..
+```
+
+### 6. Configure the backend
 
 Create a separate runtime password file in `.local` in the same format.
 Use `127.0.0.1`, port `5433`, database `steppilot`, role `steppilot_app`
@@ -354,7 +437,7 @@ The local database connection uses loopback.
 Hosted connections must use verified TLS with `sslmode=verify-full`.
 Hosted deployment and connectivity have not yet been verified.
 
-### 6. Run the backend
+### 7. Run the backend
 
 In the same configured CMD session:
 
@@ -376,7 +459,7 @@ The server listens on:
 http://127.0.0.1:8080
 ```
 
-### 7. Check application health
+### 8. Check application health
 
 Open another terminal:
 
@@ -396,17 +479,12 @@ Check readiness:
 curl.exe -i http://127.0.0.1:8080/readyz
 ```
 
-A freshly migrated development database does not contain an
-initialized project or a pinned demonstration version.
-
-In this state, the HTTP server remains alive, but execution readiness
-returns HTTP 503 and the background worker is disabled.
-
-An initialized application becomes ready only after successful
-startup reconciliation and worker initialization.
-
-The integration test suite verifies HTTP 200 readiness with a
-synthetic initialized project.
+After offline initialization, start the server and expect HTTP 200 from
+`/readyz` once startup reconciliation succeeds, the worker is active and
+the database readiness probe passes. Starting against a freshly migrated
+database without a demo pin leaves liveness at HTTP 200 and readiness at
+HTTP 503, with execution disabled. Restart the server after offline
+initialization if it was started before the demo pin existed.
 
 Detected storage failures disable readiness and stop new worker
 claims. The worker is not restarted automatically in Phase 1.
@@ -465,7 +543,8 @@ Definition: [onboarding.json](examples/onboarding.json)
 The request bodies [normal.json](examples/normal.json) and
 [fail-provision.json](examples/fail-provision.json) illustrate
 `POST /api/v1/demo/runs`. The server supplies the pinned version
-and synthetic input.
+and synthetic input. Use an owner API key or either browser session kind.
+For a browser session, include the trusted Origin and session CSRF token.
 
 The workflow contains four simulated operations:
 
@@ -491,7 +570,8 @@ Definition: [support-ticket.json](examples/support-ticket.json)
 Use the definition as the `draft` property when authoring this workflow.
 In [ticket-run.json](examples/ticket-run.json), replace the placeholder
 with the published version's `id`. The resulting body targets
-`POST /api/v1/workflows/{workflow_id}/runs` for that workflow.
+`POST /api/v1/workflows/{workflow_id}/runs` for that workflow. This operation
+requires owner credentials and the browser mutation headers when using a cookie.
 
 This workflow uses the configurable select action to transform
 workflow inputs and previous step outputs into a ticket preview.
@@ -525,17 +605,42 @@ go test -count=1 -v ./internal/action ./internal/workflow ./internal/engine
 
 These tests do not require a running PostgreSQL instance or HTTP server.
 
-### Current limitations
+## Sandbox policies and limitations
 
-- One application process and one sequential execution worker.
-- Workflows execute one ordered path at a time.
-- Actions are restricted to registered implementations.
-- All demonstration operations are simulated.
-- Credential authentication and browser session protection are planned for M6.
-- Previously unfinished executions become interrupted on startup.
-- Retries, idempotency and automatic recovery are planned for Phase 2.
-- No exactly-once external side-effect guarantee.
-- No production deployment or measured performance claims.
+| Policy | Default |
+|---|---|
+| Owner browser session | 8 hours |
+| Visitor browser session | 24 hours |
+| Owner login | 5 attempts per rolling minute and at most 1 password verification in progress |
+| Visitor session issuance | 30 requests per rolling minute |
+| Visitor run admission | 3 accepted starts per visitor session per rolling minute, including runs that already finished |
+| Global queue capacity | 10 queued runs, excluding active execution |
+| Execution deadlines | 5 seconds per action and 30 seconds per run from claim |
+| Cleanup | About 60 seconds between worker passes, with up to 50 eligible runs and 50 expired sessions per pass |
+
+The two authentication throttles are independent, process-local and shared across
+all callers. A process restart clears their counters. PostgreSQL checks the visitor
+quota and global queue capacity in the same transaction that admits a run, so a
+quota rejection creates no run. The API returns `429` with `Retry-After` when a
+limit rejects a request.
+
+Expiry denies access immediately. Session or API key revocation blocks future use
+of that credential and leaves accepted work to the worker. Physical deletion is
+asynchronous. Between executions or while idle, the worker deletes eligible
+terminal runs from expired visitor sessions. PostgreSQL cascades those deletions
+to step records, attempts and events. Owner history and unexpired visitor history
+are preserved. Queued and running work is kept until it reaches a terminal state,
+and an expired session is eligible for deletion only when no runs reference it.
+Worker availability and eligible-record backlog determine when cleanup completes.
+The limits bound each pass, while total storage can grow, including through
+retained owner history.
+
+Phase 1 runs one application process and one sequential worker. Workflows follow
+one ordered path through registered actions and use simulated effects. Startup
+reconciliation records interruption for unfinished runs. Retries, idempotency
+and automatic crash recovery are planned for Phase 2. Resume, DAG execution,
+schedules, distributed workers, real external effects and exactly-once guarantees
+are also outside the current implementation.
 
 ## Persistent execution architecture
 
@@ -607,8 +712,8 @@ a start time or execution attempts.
 
 Reconciliation processes each run in a separate transaction.
 
-This is preservation of durable execution evidence, not automatic
-execution recovery.
+Reconciliation preserves committed execution evidence and leaves the interrupted
+runs terminal.
 
 ### Operational assumptions
 
@@ -629,8 +734,9 @@ database operations.
 Integration tests use a dedicated disposable PostgreSQL database
 named `steppilot_test`.
 
-Never run the integration fixture against development or hosted
-application data.
+The fixtures clear or replace data. Apply them only to the local disposable
+`steppilot_test` database. The `postgres` administrator applies migrations and
+fixtures. All eight Go scenarios connect as the restricted `steppilot_app` role.
 
 ### Prepare the test database
 
@@ -646,19 +752,28 @@ Bootstrap its schema:
 psql -h 127.0.0.1 -p 5433 -U postgres -d steppilot_test -v ON_ERROR_STOP=1 -f db\bootstrap.sql
 ```
 
-Apply the existing Goose migration using the same administrative
-migration procedure documented above, but targeting `steppilot_test`
-instead of `steppilot`.
+Create a private temporary administrator password file in `.local` with an entry
+for `steppilot_test`, following the migration password-file format above. From the
+repository root, apply the migration and keep this CMD window open for fixture
+resets. Enter the full password-file path without surrounding quotes.
 
-Use a private temporary administrator password file and remove it
-after migration. Do not pass passwords in command arguments.
+```cmd
+set "PGPASSWORD="
+set "PGSERVICE="
+set "PGPASSFILE="
+set /p "PGPASSFILE=Temporary test administrator password file path: "
+set "GOOSE_DRIVER=postgres"
+set "GOOSE_DBSTRING=postgres://postgres@127.0.0.1:5433/steppilot_test?sslmode=disable"
+goose -env=none -dir db/migrations -table steppilot.goose_db_version up
+set "GOOSE_DRIVER="
+set "GOOSE_DBSTRING="
+```
 
-Create a separate test password file using the runtime format above
-with database `steppilot_test` and role `steppilot_app`.
-
-Restrict access to this file.
-
-Configure the test environment from the repository root:
+In a second CMD window, create a separate private password file in `.local` for
+`steppilot_test` and `steppilot_app` using the runtime format above. The local
+PostgreSQL instance already has that role from development bootstrap. From the
+repository root, configure this CMD window for the Go tests. Enter the full path
+to the test runtime password file without surrounding quotes.
 
 ```cmd
 set "PGPASSWORD="
@@ -666,88 +781,64 @@ set "PGSERVICE="
 set "PGPASSFILE="
 set /p "PGPASSFILE=Test runtime password file path: "
 set "TEST_DATABASE_URL=postgres://steppilot_app@127.0.0.1:5433/steppilot_test?sslmode=disable"
+cd backend
 ```
 
-### Reset the fixture
+### Reset the database before each scenario
 
-Before each integration test, run the following command from the
-repository root:
+In the administrator CMD window at the repository root, apply the base fixture
+before **each** of the eight tests, including tests in the same Go package.
 
 ```cmd
 psql -h 127.0.0.1 -p 5433 -U postgres -d steppilot_test -v ON_ERROR_STOP=1 -f backend\internal\run\testdata\seed.sql
 ```
 
-The fixture clears the application tables in the disposable test
-database and creates a synthetic project, pinned workflow version
-and visitor sessions.
+The [base fixture](backend/internal/run/testdata/seed.sql) clears application
+tables and creates a synthetic project, pinned workflow version and visitor
+sessions. The fixture scripts check the test database name and administrator role.
 
-A database-name and administrator guard protects normal application
-data from accidental fixture execution.
+For `TestAuthenticationAPI` and `TestAuthenticatedExecution`, apply the
+[authentication fixture](backend/internal/httpapi/testdata/auth.sql) immediately
+after the base reset for each scenario.
+
+```cmd
+psql -h 127.0.0.1 -p 5433 -U postgres -d steppilot_test -v ON_ERROR_STOP=1 -f backend\internal\httpapi\testdata\auth.sql
+```
+
+For `TestRetention`, apply the [retention fixture](backend/internal/run/testdata/retention.sql)
+immediately after its base reset. The other five tests use the base fixture alone.
+
+```cmd
+psql -h 127.0.0.1 -p 5433 -U postgres -d steppilot_test -v ON_ERROR_STOP=1 -f backend\internal\run\testdata\retention.sql
+```
 
 ### Run the tests
 
-From the backend directory:
+After each scenario's fixtures succeed, run its command from `backend` in the
+restricted CMD window. Finish the test before resetting the database for the next one.
 
-```cmd
-go test -tags=integration -count=1 -v -run "^TestAdmissionAndClaim$" ./internal/run
-```
+| Windows CMD command | Coverage |
+|---|---|
+| `go test -tags=integration -count=1 -v -run "^TestAdmissionAndClaim$" ./internal/run` | Concurrent queue admission and FIFO claims |
+| `go test -tags=integration -count=1 -v -run "^TestPersistentExecution$" ./internal/run` | Execution transitions, success and failure persistence, and ordered events |
+| `go test -tags=integration -count=1 -v -run "^TestRuntimeLifecycle$" ./cmd/steppilot` | Startup reconciliation, worker execution and readiness under injected storage loss |
+| `go test -tags=integration -count=1 -v -run "^TestExecutionAPI$" ./internal/httpapi` | Run admission, validation, actor-scoped detail and pagination |
+| `go test -tags=integration -count=1 -v -run "^TestAuthoringAPI$" ./internal/httpapi` | Stale drafts, strict validation, concurrent publication, immutable versions and the demo pin. Support-ticket and onboarding workflows run through the same worker. |
+| `go test -tags=integration -count=1 -v -run "^TestAuthenticationAPI$" ./internal/httpapi` | Owner, visitor and bearer authentication, invalid and revoked credentials, session expiry, throttling, and storage failure |
+| `go test -tags=integration -count=1 -v -run "^TestAuthenticatedExecution$" ./internal/httpapi` | Authenticated background runs, owner key execution, scoped history and independent visitor quotas that count terminal runs |
+| `go test -tags=integration -count=1 -v -run "^TestRetention$" ./internal/run` | Bounded cascade cleanup, preservation of owner and active history, repeat cleanup and worker scheduling |
 
-Reset the fixture before executing:
+After the final scenario, clear `PGPASSFILE` in the administrator CMD window and
+delete the temporary administrator password file.
 
-```cmd
-go test -tags=integration -count=1 -v -run "^TestPersistentExecution$" ./internal/run
-```
+The runtime lifecycle test simulates restart in-process by persisting unfinished
+executions and reopening the PostgreSQL pool. It injects storage loss by closing
+the pool, which produces an expected worker-error log.
 
-Reset the fixture again before executing:
-
-```cmd
-go test -tags=integration -count=1 -v -run "^TestRuntimeLifecycle$" ./cmd/steppilot
-```
-
-Reset `steppilot_test` with the fixture above before each HTTP scenario.
-Run these commands independently from `backend`.
-
-```cmd
-go test -tags=integration -count=1 -v -run "^TestExecutionAPI$" ./internal/httpapi
-```
-
-Reset the fixture again before running the authoring scenario.
-
-```cmd
-go test -tags=integration -count=1 -v -run "^TestAuthoringAPI$" ./internal/httpapi
-```
-
-Both tests expect an empty run history. `TestExecutionAPI` exercises
-request validation, admission, actor isolation, pagination and recorded
-success and failure. `TestAuthoringAPI` exercises stale edits, strict
-validation, concurrent publication, version pagination and demo pinning.
-It runs the support-ticket workflow and two onboarding versions through
-the same worker.
-
-The tests verify:
-
-- Admission validation and actor restrictions.
-- Concurrent queue-capacity enforcement.
-- FIFO claims and ordered events.
-- Successful and failed execution persistence.
-- Preservation of successful outputs after later failures.
-- Rejection of invalid state transitions.
-- Actor-scoped execution-detail retrieval.
-- Startup interruption of unfinished executions without replay.
-- Actual background-worker execution.
-- Readiness behaviour following injected storage unavailability.
-
-The lifecycle test simulates an earlier process disappearing by
-constructing persisted unfinished state and reopening the
-PostgreSQL connection pool.
-
-Storage failure is injected by closing the connection pool.
-These tests are not operating-system crash tests or real network
-outage tests.
-
-The current integration tests are run individually with a fresh
-fixture. A consolidated isolated test lifecycle and CI pipeline
-will be introduced in M7.
+The full M6 local regression suite passed, including actual execution of all eight
+PostgreSQL scenarios with independent fixture resets. Consolidated CI and hosted
+database verification remain M7 work. Race detection is pending Linux CI because
+CGO was disabled and GCC was unavailable in the Windows verification environment.
 
 ## Development milestones
 
@@ -757,7 +848,7 @@ will be introduced in M7.
 - [x] M4 — Persisted executions and background worker
 - [x] M5 — Execution APIs (M5.1), authoring and publication (M5.2),
   OpenAPI contract and documentation (M5.3)
-- [ ] M6 — Authentication, isolation and sandbox limits
+- [x] M6 — Authentication, isolation and sandbox limits
 - [ ] M7 — Integration tests, CI and hosted database verification
 
 ## Engineering principles
