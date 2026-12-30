@@ -10,7 +10,10 @@ import (
 	"github.com/sujalkyal/step-pilot/backend/internal/run"
 )
 
-const pollInterval = 250 * time.Millisecond
+const (
+	pollInterval    = 250 * time.Millisecond
+	cleanupInterval = time.Minute
+)
 
 type Worker struct {
 	store    *run.Store
@@ -38,7 +41,41 @@ func (w *Worker) Run(
 
 	defer slog.Info("Execution worker stopped")
 
+	// A zero time makes the first cleanup eligible immediately.
+	var nextCleanup time.Time
+
 	for {
+		if ctx.Err() != nil {
+			return nil
+		}
+
+		// Perform bounded cleanup between executions,
+		// including periods when the queue is empty.
+		if !time.Now().Before(nextCleanup) {
+			stats, err := w.store.CleanupExpiredVisitors(
+				context.WithoutCancel(ctx),
+			)
+
+			if err != nil {
+				return fmt.Errorf(
+					"clean expired sandbox data: %w",
+					err,
+				)
+			}
+
+			nextCleanup = time.Now().Add(cleanupInterval)
+
+			if stats.RunsDeleted > 0 ||
+				stats.SessionsDeleted > 0 {
+				slog.Info(
+					"Expired sandbox data cleaned",
+					"runs_deleted", stats.RunsDeleted,
+					"sessions_deleted", stats.SessionsDeleted,
+				)
+			}
+		}
+
+		// Shutdown may have been requested during cleanup.
 		if ctx.Err() != nil {
 			return nil
 		}

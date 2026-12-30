@@ -16,13 +16,37 @@ import (
 )
 
 func main() {
-	if len(os.Args) != 2 || os.Args[1] != "serve" {
-		fmt.Fprintln(os.Stderr, "usage: steppilot serve")
+	var err error
+
+	switch {
+	case len(os.Args) == 2 && os.Args[1] == "serve":
+		err = serve()
+
+	case len(os.Args) == 2 && os.Args[1] == "init":
+		err = initProject()
+
+	case len(os.Args) == 3 &&
+		os.Args[1] == "key" &&
+		os.Args[2] == "create":
+		err = createAPIKey()
+
+	case len(os.Args) == 4 &&
+		os.Args[1] == "key" &&
+		os.Args[2] == "revoke":
+		err = revokeAPIKey(os.Args[3])
+
+	default:
+		fmt.Fprintln(
+			os.Stderr,
+			"usage: steppilot serve | init | key create | key revoke KEY_ID",
+		)
+
 		os.Exit(2)
 	}
 
-	if err := serve(); err != nil {
-		slog.Error("server stopped with an error", "error", err)
+	if err != nil {
+		slog.Error("StepPilot command failed", "error", err)
+
 		os.Exit(1)
 	}
 }
@@ -122,5 +146,7 @@ func serve() error {
 		ctx,
 		listener,
 		pool,
+		cfg.PublicOrigin,
+		cfg.AppEnv == "hosted",
 	)
 }

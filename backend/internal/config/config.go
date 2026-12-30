@@ -2,6 +2,7 @@ package config
 
 import (
 	"errors"
+	"fmt"
 	"net"
 	"net/url"
 	"os"
@@ -112,11 +113,25 @@ func validateOrigin(cfg Config) error {
 }
 
 func validateDatabaseURL(cfg Config) error {
-	if cfg.DatabaseURL == "" {
-		return errors.New("DATABASE_URL is required")
+	return validateDatabaseConnection(
+		cfg.AppEnv,
+		cfg.DatabaseURL,
+		"DATABASE_URL",
+		"steppilot_app",
+	)
+}
+
+func validateDatabaseConnection(
+	appEnv string,
+	rawURL string,
+	setting string,
+	localRole string,
+) error {
+	if rawURL == "" {
+		return fmt.Errorf("%s is required", setting)
 	}
 
-	dsn, err := url.Parse(cfg.DatabaseURL)
+	dsn, err := url.Parse(rawURL)
 
 	if err != nil ||
 		(dsn.Scheme != "postgres" &&
@@ -129,68 +144,79 @@ func validateDatabaseURL(cfg Config) error {
 		len(dsn.Path) <= 1 ||
 		strings.Contains(dsn.Path[1:], "/") ||
 		dsn.Fragment != "" {
-		return errors.New(
-			"DATABASE_URL must be a valid PostgreSQL connection URL",
+		return fmt.Errorf(
+			"%s must be a valid PostgreSQL connection URL",
+			setting,
 		)
 	}
 
 	options, err := url.ParseQuery(dsn.RawQuery)
 	if err != nil {
-		return errors.New(
-			"DATABASE_URL contains invalid connection options",
+		return fmt.Errorf(
+			"%s contains invalid connection options",
+			setting,
 		)
 	}
 
-	// Only connection options that are currently needed
-	// are accepted.
 	for key, values := range options {
 		if key != "sslmode" && key != "sslrootcert" {
-			return errors.New(
-				"DATABASE_URL contains an unsupported connection option",
+			return fmt.Errorf(
+				"%s contains an unsupported connection option",
+				setting,
 			)
 		}
 
 		if len(values) != 1 || values[0] == "" {
-			return errors.New(
-				"DATABASE_URL contains an invalid connection option",
+			return fmt.Errorf(
+				"%s contains an invalid connection option",
+				setting,
 			)
 		}
 	}
 
 	sslMode := options.Get("sslmode")
 
-	switch cfg.AppEnv {
+	switch appEnv {
 	case "local":
 		if dsn.Hostname() != "127.0.0.1" {
-			return errors.New(
-				"local DATABASE_URL must use the loopback address",
+			return fmt.Errorf(
+				"local %s must use the loopback address",
+				setting,
 			)
 		}
 
-		if dsn.User.Username() != "steppilot_app" {
-			return errors.New(
-				"local DATABASE_URL must use steppilot_app",
+		if dsn.User.Username() != localRole {
+			return fmt.Errorf(
+				"local %s must use %s",
+				setting,
+				localRole,
 			)
 		}
 
 		if dsn.Path != "/steppilot" {
-			return errors.New(
-				"local DATABASE_URL must target the steppilot database",
+			return fmt.Errorf(
+				"local %s must target the steppilot database",
+				setting,
 			)
 		}
 
 		if sslMode != "disable" {
-			return errors.New(
-				"local DATABASE_URL must explicitly use sslmode=disable",
+			return fmt.Errorf(
+				"local %s must explicitly use sslmode=disable",
+				setting,
 			)
 		}
 
 	case "hosted":
 		if sslMode != "verify-full" {
-			return errors.New(
-				"hosted DATABASE_URL must use sslmode=verify-full",
+			return fmt.Errorf(
+				"hosted %s must use sslmode=verify-full",
+				setting,
 			)
 		}
+
+	default:
+		return errors.New("APP_ENV must be local or hosted")
 	}
 
 	return nil

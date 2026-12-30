@@ -9,13 +9,9 @@ import (
 	"github.com/sujalkyal/step-pilot/backend/internal/workflow"
 )
 
-// ActorResolver represents the authentication boundary.
-//
-// The production application supplies no resolver in M5,
-// so protected routes reject every external caller.
-//
-// Integration tests supply a trusted fixture resolver.
-// M6 will supply actual credential verification.
+// ActorResolver establishes an already verified caller identity.
+// Production uses credential verification; tests may supply
+// trusted fixture identities.
 type ActorResolver func(
 	r *http.Request,
 ) (run.Actor, error)
@@ -40,6 +36,24 @@ func New(
 	registry *action.Registry,
 	ready func() bool,
 	resolve ActorResolver,
+) http.Handler {
+	return newRouter(
+		runs,
+		workflows,
+		registry,
+		ready,
+		resolve,
+		nil,
+	)
+}
+
+func newRouter(
+	runs *run.Store,
+	workflows *workflow.Store,
+	registry *action.Registry,
+	ready func() bool,
+	resolve ActorResolver,
+	security *authentication,
 ) http.Handler {
 	a := &API{
 		runs:      runs,
@@ -105,6 +119,10 @@ func New(
 
 	a.registerAuthoring(mux)
 
+	if security != nil {
+		security.register(mux)
+	}
+
 	return withRequestID(mux)
 }
 
@@ -122,7 +140,12 @@ func (a *API) withActor(
 
 		actor, err := a.resolve(r)
 
-		if err != nil || !actor.Valid() {
+		if err != nil {
+			writeAuthenticationError(w, r, err)
+			return
+		}
+
+		if !actor.Valid() {
 			writeRunError(w, r, run.ErrInvalidActor)
 			return
 		}
