@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"strings"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -29,10 +30,15 @@ func OpenAdmin(
 		)
 	}
 
-	if poolConfig.ConnConfig.User == "steppilot_app" {
-		return nil, errors.New(
-			"administrator connection cannot use the runtime role",
-		)
+	expectedUser, err := expectedAdminRole(
+		cfg.AppEnv,
+		poolConfig.ConnConfig.Host,
+		poolConfig.ConnConfig.Port,
+		poolConfig.ConnConfig.User,
+	)
+
+	if err != nil {
+		return nil, err
 	}
 
 	poolConfig.MaxConns = 1
@@ -90,7 +96,7 @@ func OpenAdmin(
 		)
 	}
 
-	if user != poolConfig.ConnConfig.User ||
+	if user != expectedUser ||
 		user == "steppilot_app" ||
 		database != poolConfig.ConnConfig.Database ||
 		!ownsSchema {
@@ -102,4 +108,55 @@ func OpenAdmin(
 	}
 
 	return pool, nil
+}
+
+// expectedAdminRole determines the actual PostgreSQL role expected
+// after authentication. Supabase's shared session pooler requires
+// a project-qualified login while PostgreSQL reports the base role.
+func expectedAdminRole(
+	appEnv string,
+	host string,
+	port uint16,
+	login string,
+) (string, error) {
+	if login == "" || login == "steppilot_app" {
+		return "", errors.New(
+			"administrator connection requires a schema-owner role",
+		)
+	}
+
+	if appEnv != "hosted" ||
+		!strings.HasSuffix(
+			strings.ToLower(host),
+			".pooler.supabase.com",
+		) {
+		return login, nil
+	}
+
+	// StepPilot supports the shared session pooler for hosted
+	// administrative work, not transaction pooling.
+	if port != 5432 {
+		return "", errors.New(
+			"Supabase administrator connection requires session pooling on port 5432",
+		)
+	}
+
+	role, projectRef, found := strings.Cut(login, ".")
+
+	if !found || role != "postgres" || projectRef == "" {
+		return "", errors.New(
+			"Supabase administrator login must use postgres.PROJECT_REF",
+		)
+	}
+
+	for _, character := range projectRef {
+		if !(character >= 'a' && character <= 'z') &&
+			!(character >= '0' && character <= '9') {
+			return "", errors.New(
+				"Supabase administrator login contains an invalid project reference",
+			)
+		}
+	}
+
+	return role, nil
 }
