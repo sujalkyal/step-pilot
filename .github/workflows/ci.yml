@@ -1,0 +1,337 @@
+name: Backend CI
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    name: Verify Go backend and PostgreSQL
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    services:
+      postgres:
+        image: postgres:17
+
+        # Disposable CI-only credentials.
+        # Never use development or hosted credentials here.
+        env:
+          POSTGRES_DB: steppilot_test
+          POSTGRES_USER: postgres
+          POSTGRES_PASSWORD: ci_postgres_only
+
+        ports:
+          - "5433:5432"
+
+        options: >-
+          --health-cmd "pg_isready -U postgres -d steppilot_test"
+          --health-interval 5s
+          --health-timeout 3s
+          --health-retries 12
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+
+      - name: Set up Go
+        uses: actions/setup-go@v6
+        with:
+          go-version-file: backend/go.mod
+          cache-dependency-path: backend/go.sum
+
+      - name: Verify toolchain
+        run: |
+          go version
+          go env GOOS GOARCH CGO_ENABLED
+          gcc --version
+
+          if ! command -v psql >/dev/null; then
+            sudo apt-get update
+            sudo apt-get install -y postgresql-client
+          fi
+
+          psql --version
+
+      - name: Download and verify Go dependencies
+        working-directory: backend
+        run: |
+          go mod download
+          go mod verify
+
+      - name: Check Go formatting
+        working-directory: backend
+        run: |
+          unformatted="$(gofmt -l .)"
+
+          if [ -n "$unformatted" ]; then
+            echo "The following Go files require formatting:"
+            printf '%s\n' "$unformatted"
+            exit 1
+          fi
+
+      - name: Run static analysis
+        working-directory: backend
+        run: |
+          go vet ./...
+          go vet -tags=integration ./...
+
+      - name: Run unit tests with race detection
+        working-directory: backend
+        env:
+          CGO_ENABLED: "1"
+        run: |
+          go test -race -count=1 ./...
+
+      - name: Build StepPilot
+        working-directory: backend
+        run: |
+          go build -o "$RUNNER_TEMP/steppilot" ./cmd/steppilot
+
+      - name: Verify dependency declarations
+        working-directory: backend
+        run: |
+          go mod tidy
+          git diff --exit-code -- go.mod go.sum
+
+      - name: Install pinned Goose migration tool
+        run: |
+          go install github.com/pressly/goose/v3/cmd/goose@v3.30.2
+          "$(go env GOPATH)/bin/goose" -version
+
+      - name: Bootstrap disposable database
+        env:
+          PGPASSWORD: ci_postgres_only
+        run: |
+          psql -X \
+            -h 127.0.0.1 \
+            -p 5433 \
+            -U postgres \
+            -d steppilot_test \
+            -v ON_ERROR_STOP=1 \
+            -f db/bootstrap.sql
+
+          # Repeating bootstrap must be safe.
+          psql -X \
+            -h 127.0.0.1 \
+            -p 5433 \
+            -U postgres \
+            -d steppilot_test \
+            -v ON_ERROR_STOP=1 \
+            -f db/bootstrap.sql
+
+          # Test-only password for the restricted runtime role.
+          psql -X \
+            -h 127.0.0.1 \
+            -p 5433 \
+            -U postgres \
+            -d steppilot_test \
+            -v ON_ERROR_STOP=1 <<'SQL'
+          ALTER ROLE steppilot_app PASSWORD 'ci_runtime_only';
+          SQL
+
+      - name: Apply and verify migrations
+        env:
+          PGPASSWORD: ci_postgres_only
+          GOOSE_DRIVER: postgres
+          GOOSE_DBSTRING: "postgres://postgres@127.0.0.1:5433/steppilot_test?sslmode=disable"
+        run: |
+          goose="$(go env GOPATH)/bin/goose"
+
+          "$goose" -env=none \
+            -dir db/migrations \
+            -table steppilot.goose_db_version \
+            up
+
+          # Repeated migration must be a no-op.
+          "$goose" -env=none \
+            -dir db/migrations \
+            -table steppilot.goose_db_version \
+            up
+
+          "$goose" -env=none \
+            -dir db/migrations \
+            -table steppilot.goose_db_version \
+            status
+
+          table_count="$(psql -X -Atq \
+            -h 127.0.0.1 \
+            -p 5433 \
+            -U postgres \
+            -d steppilot_test \
+            -v ON_ERROR_STOP=1 \
+            -c "SELECT count(*)
+                FROM information_schema.tables
+                WHERE table_schema = 'steppilot'
+                  AND table_type = 'BASE TABLE'
+                  AND table_name <> 'goose_db_version'")"
+
+          if [ "$table_count" != "9" ]; then
+            echo "Expected nine application tables."
+            exit 1
+          fi
+
+          echo "Application schema verified."
+
+      - name: Verify restricted runtime privileges
+        env:
+          PGPASSWORD: ci_runtime_only
+        run: |
+          result="$(psql -X -Atq \
+            -h 127.0.0.1 \
+            -p 5433 \
+            -U steppilot_app \
+            -d steppilot_test \
+            -v ON_ERROR_STOP=1 <<'SQL'
+          SELECT
+              current_user,
+              current_database(),
+              has_schema_privilege(
+                  current_user, 'steppilot', 'USAGE'
+              ),
+              has_schema_privilege(
+                  current_user, 'steppilot', 'CREATE'
+              ),
+              has_table_privilege(
+                  current_user, 'steppilot.workflow_versions', 'UPDATE'
+              ),
+              has_table_privilege(
+                  current_user, 'steppilot.run_events', 'UPDATE'
+              ),
+              has_table_privilege(
+                  current_user, 'steppilot.goose_db_version', 'SELECT'
+              );
+          SQL
+          )"
+
+          expected="steppilot_app|steppilot_test|t|f|f|f|f"
+
+          if [ "$result" != "$expected" ]; then
+            echo "Unexpected database identity or privileges."
+            exit 1
+          fi
+
+          psql -X \
+            -h 127.0.0.1 \
+            -p 5433 \
+            -U steppilot_app \
+            -d steppilot_test \
+            -v ON_ERROR_STOP=1 \
+            -c "SELECT id, version_id, status, next_event_seq
+                FROM steppilot.runs
+                LIMIT 0;"
+
+          echo "Restricted runtime privileges verified."
+
+      - name: Verify project initialization is repeatable
+        working-directory: backend
+        env:
+          CGO_ENABLED: "1"
+          PGPASSWORD: ci_postgres_only
+          TEST_ADMIN_DATABASE_URL: "postgres://postgres@127.0.0.1:5433/steppilot_test?sslmode=disable"
+        run: |
+          go test -race \
+            -tags=integration \
+            -count=1 \
+            -v \
+            -run '^TestAdminInitialization$' \
+            ./internal/admin
+
+      - name: Run isolated PostgreSQL integration scenarios
+        env:
+          CGO_ENABLED: "1"
+        shell: bash
+        run: |
+          set -euo pipefail
+
+          unset ADMIN_DATABASE_URL
+          unset TEST_ADMIN_DATABASE_URL
+          unset DATABASE_URL
+          unset PGSERVICE
+          unset PGPASSFILE
+          unset PGPASSWORD
+
+          apply_fixture() {
+            PGPASSWORD=ci_postgres_only psql -X \
+              -h 127.0.0.1 \
+              -p 5433 \
+              -U postgres \
+              -d steppilot_test \
+              -v ON_ERROR_STOP=1 \
+              -f "$1"
+          }
+
+          run_scenario() {
+            local name="$1"
+            local package="$2"
+            local fixture="${3:-base}"
+
+            echo "::group::$name"
+
+            # Clear previous scenario data and restore the base fixture.
+            apply_fixture backend/internal/run/testdata/seed.sql
+
+            case "$fixture" in
+              base)
+                ;;
+              auth)
+                apply_fixture backend/internal/httpapi/testdata/auth.sql
+                ;;
+              retention)
+                apply_fixture backend/internal/run/testdata/retention.sql
+                ;;
+              *)
+                echo "Unexpected integration fixture."
+                exit 1
+                ;;
+            esac
+
+            (
+              cd backend
+
+              # Ensure a renamed or missing test cannot silently pass.
+              go test -tags=integration \
+                -list "^${name}$" \
+                "$package" | grep -Fx "$name"
+
+              # The application test receives only the restricted credential.
+              PGPASSWORD=ci_runtime_only \
+              TEST_DATABASE_URL="postgres://steppilot_app@127.0.0.1:5433/steppilot_test?sslmode=disable" \
+              go test -race \
+                -tags=integration \
+                -count=1 \
+                -v \
+                -run "^${name}$" \
+                "$package"
+            )
+
+            echo "::endgroup::"
+          }
+
+          run_scenario TestAdmissionAndClaim ./internal/run
+
+          run_scenario TestPersistentExecution ./internal/run
+
+          run_scenario TestRuntimeLifecycle ./cmd/steppilot
+
+          run_scenario TestExecutionAPI ./internal/httpapi
+
+          run_scenario TestAuthoringAPI ./internal/httpapi
+
+          run_scenario TestAuthenticationAPI ./internal/httpapi auth
+
+          run_scenario TestAuthenticatedExecution ./internal/httpapi auth
+
+          run_scenario TestRetention ./internal/run retention
+
+          echo "All eight PostgreSQL runtime integration scenarios passed."

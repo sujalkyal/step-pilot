@@ -49,6 +49,9 @@ only when justified by actual requirements.
 
 ```text
 step-pilot/
+├── .github/
+│   └── workflows/
+│       └── ci.yml           # Automated backend verification
 ├── api/
 │   └── openapi.yaml         # HTTP contract and examples
 ├── backend/
@@ -839,6 +842,54 @@ The full M6 local regression suite passed, including actual execution of all eig
 PostgreSQL scenarios with independent fixture resets. Consolidated CI and hosted
 database verification remain M7 work. Race detection is pending Linux CI because
 CGO was disabled and GCC was unavailable in the Windows verification environment.
+
+## Continuous integration
+
+StepPilot uses [GitHub Actions](.github/workflows/ci.yml)
+to verify backend changes on pull requests targeting `main`
+and pushes to `main`.
+
+The CI workflow runs on a temporary Linux runner using the
+Go version declared in `backend/go.mod`.
+
+Every run performs:
+
+- Go dependency download and integrity verification.
+- Formatting and static analysis checks.
+- Unit tests with Go race detection.
+- Compilation of the StepPilot executable.
+- Verification of committed dependency declarations.
+- Fresh PostgreSQL 17 database preparation.
+- Repeatable database bootstrap and Goose migrations.
+- Verification of restricted runtime database privileges.
+- Automated project initialization and duplicate initialization checks.
+- All eight PostgreSQL runtime integration scenarios with race detection.
+
+The PostgreSQL service container is disposable and contains
+only synthetic test data and CI-only credentials.
+
+Database bootstrap, migrations, initialization and fixture
+preparation use the administrator role. Runtime integration
+tests connect as the restricted `steppilot_app` role.
+
+Each runtime integration scenario receives an independent
+fixture reset. Scenarios execute sequentially because they
+share the same disposable database.
+
+The initialization test runs against freshly migrated storage,
+before the integration fixtures are installed. It verifies
+that repeated initialization cannot replace existing owner
+credentials, workflow definitions or the pinned demonstration.
+
+No development or hosted database credentials are required
+by CI.
+
+A successful CI run is evidence that the committed backend
+passes its automated checks in a clean environment. It does
+not establish production availability, performance guarantees
+or the absence of all possible concurrency defects.
+
+The CI workflow is not an application deployment pipeline.
 
 ## Development milestones
 
