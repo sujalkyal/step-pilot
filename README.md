@@ -14,15 +14,17 @@ wrapping an existing workflow orchestration framework.
 
 > **Development status**
 >
-> M6 is complete and locally verified. The local backend supports authenticated
-> use and implements all 20 operations in the [OpenAPI 3.0.3 contract](api/openapi.yaml).
-> StepPilot is a self-hostable, Phase 1 sequential workflow sandbox. It stores
-> editable drafts, publishes immutable versions, and executes them through a
-> PostgreSQL-backed FIFO queue and a single background worker.
+> Phase 1 backend implementation and verification are complete through M7.
+> StepPilot is a self-hostable sequential workflow sandbox with 20 implemented
+> HTTP operations, editable drafts, immutable versions, and a PostgreSQL-backed
+> FIFO queue served by one background worker.
 >
-> M7 CI and hosted database verification are pending, along with the frontend
-> and public application hosting. A production-grade distributed durable
-> workflow engine remains future work.
+> Linux CI is on `main`, and hosted PostgreSQL verification passed from a local
+> Go executable. Final review, branch CI and merge of `feat/hosted-postgres`
+> remain pending.
+>
+> The frontend and public HTTPS application deployment are pending. Distributed
+> execution and durable recovery are future Phase 2 work.
 
 ## Project goals
 
@@ -73,9 +75,11 @@ step-pilot/
 │   ├── go.mod
 │   └── go.sum
 ├── db/
-│   ├── bootstrap.sql        # Database roles and schema setup
+│   ├── bootstrap.sql        # Local and disposable CI database bootstrap
+│   ├── bootstrap-supabase.sql # Private schema and restricted role on Supabase
 │   └── migrations/          # Version-controlled SQL migrations
 ├── docs/
+│   ├── hosted-postgres.md   # Hosted PostgreSQL setup and smoke test
 │   └── schema.md            # Database data dictionary
 ├── examples/
 │   ├── onboarding.json      # Customer onboarding workflow
@@ -95,6 +99,8 @@ step-pilot/
 - Liveness and readiness endpoints.
 - Graceful HTTP server shutdown.
 - PostgreSQL 17 through Docker Compose.
+- Hosted PostgreSQL support verified on Supabase through its IPv4-compatible
+  session pooler, using verified TLS and separate administrator and runtime roles.
 - Private PostgreSQL schema containing nine application tables.
 - Database migrations managed using Goose.
 - Restricted application database role.
@@ -437,9 +443,6 @@ set "DATABASE_URL=postgres://steppilot_app@127.0.0.1:5433/steppilot?sslmode=disa
 
 The local database connection uses loopback.
 
-Hosted connections must use verified TLS with `sslmode=verify-full`.
-Hosted deployment and connectivity have not yet been verified.
-
 ### 7. Run the backend
 
 In the same configured CMD session:
@@ -493,6 +496,30 @@ Detected storage failures disable readiness and stop new worker
 claims. The worker is not restarted automatically in Phase 1.
 
 Press Ctrl+C in the server terminal to shut it down gracefully.
+
+## Hosted PostgreSQL
+
+Docker Compose remains the default for local development. To use Supabase as
+hosted PostgreSQL, follow the [hosted setup and smoke-test guide](docs/hosted-postgres.md).
+The Go API and worker ran locally over HTTP on loopback. Their database connections
+used verified TLS through the IPv4-compatible session pooler. The verification
+used Supabase Free and PostgreSQL 17.12 on 31 December 2026.
+
+Both health endpoints returned `200`. The demo endpoint returned `401` without
+credentials, `200` with the temporary owner API key, and `401` after revocation.
+All three run submissions returned `202` and passed through the same worker and
+engine.
+
+| Execution | Stored outcome | Step attempts | Ordered events |
+|---|---|---|---|
+| Customer onboarding, `normal` | `succeeded` with `{"notification_id":"N91"}` | 4 succeeded | 11 |
+| Customer onboarding, `fail_provision` | `failed` with `provision_failed`. Earlier outputs were preserved and the welcome step was `not_run`. | 2 succeeded, 1 failed | 10 |
+| Private support ticket, authored and published through the API | `succeeded` with `{"title":"Cannot sign in","severity":"high"}` | 2 succeeded | 7 |
+
+Hosted SQL confirmed two successful runs, one failed run, eight successful
+attempts and one failed attempt. The three terminal run-detail responses were
+identical after a clean stop and restart, including timestamps, outputs, attempts
+and events.
 
 ## Workflow execution engine
 
@@ -838,16 +865,15 @@ The runtime lifecycle test simulates restart in-process by persisting unfinished
 executions and reopening the PostgreSQL pool. It injects storage loss by closing
 the pool, which produces an expected worker-error log.
 
-The full M6 local regression suite passed, including actual execution of all eight
-PostgreSQL scenarios with independent fixture resets. Consolidated CI and hosted
-database verification remain M7 work. Race detection is pending Linux CI because
-CGO was disabled and GCC was unavailable in the Windows verification environment.
+The local regression suite passed all eight PostgreSQL scenarios with independent
+fixture resets. Linux CI also passed the unit suite and all eight runtime scenarios
+with race detection.
 
 ## Continuous integration
 
-StepPilot uses [GitHub Actions](.github/workflows/ci.yml)
-to verify backend changes on pull requests targeting `main`
-and pushes to `main`.
+StepPilot uses GitHub Actions to verify backend changes on pull requests targeting
+`main` and pushes to `main`. M7.1 passed CI and merged in pull request #7.
+[Backend CI workflow](.github/workflows/ci.yml)
 
 The CI workflow runs on a temporary Linux runner using the
 Go version declared in `backend/go.mod`.
@@ -889,7 +915,8 @@ passes its automated checks in a clean environment. It does
 not establish production availability, performance guarantees
 or the absence of all possible concurrency defects.
 
-The CI workflow is not an application deployment pipeline.
+CI uses disposable PostgreSQL. Hosted database verification was conducted
+separately, and public application deployment remains pending.
 
 ## Development milestones
 
@@ -900,7 +927,9 @@ The CI workflow is not an application deployment pipeline.
 - [x] M5 — Execution APIs (M5.1), authoring and publication (M5.2),
   OpenAPI contract and documentation (M5.3)
 - [x] M6 — Authentication, isolation and sandbox limits
-- [ ] M7 — Integration tests, CI and hosted database verification
+- [x] M7 — Integration tests, CI and hosted database verification. M7.1 CI is on
+  `main`. M7.2 verification passed on `feat/hosted-postgres`, which awaits final
+  review, branch CI and merge.
 
 ## Engineering principles
 
